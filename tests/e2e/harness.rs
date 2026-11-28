@@ -837,34 +837,14 @@ pub struct Cursor {
     pub visible: bool,
 }
 
-/// Outcome of a known-bug check.
+/// Outcome of an e2e acceptance check.
+#[derive(Debug)]
 pub enum CheckFailure {
-    /// The known bug reproduced — the expected outcome while it stays open.
+    /// The checked behaviour is wrong; the scenario fails with this reason.
     Reproduced(String),
     /// The check could not run (missing anchor, window not raised, menu entry
     /// not selectable). Panics instead of counting as a reproduction.
     Setup(String),
-}
-
-/// Runs `check` and treats a [`CheckFailure::Reproduced`] as the expected
-/// reproduction of `ticket`.
-///
-/// The suite stays green while the bug exists and fails loudly with promotion
-/// instructions once the correct behaviour starts passing. A
-/// [`CheckFailure::Setup`] panics: a check that could not run must never pass
-/// silently as a reproduction.
-pub fn expect_known_bug(ticket: &str, check: impl FnOnce() -> Result<(), CheckFailure>) {
-    match check() {
-        Err(CheckFailure::Reproduced(reason)) => {
-            eprintln!("EXPECTED-FAIL {ticket}: reproduced — {reason}");
-        }
-        Err(CheckFailure::Setup(reason)) => {
-            panic!("{ticket} check could not run (setup failure): {reason}");
-        }
-        Ok(()) => panic!(
-            "{ticket} no longer reproduces — remove expect_known_bug and assert the correct behaviour"
-        ),
-    }
 }
 
 // ---------------------------------------------------------------------------

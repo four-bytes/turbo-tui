@@ -454,6 +454,21 @@ pub trait View {
         (0, 0)
     }
 
+    /// Whether this view owns its viewport and handles scrolling itself.
+    ///
+    /// Views that return `true` here must also implement [`View::scroll_to`]
+    /// and [`View::scroll_position`]. The owning `Window` forwards scrollbar
+    /// and `set_scroll_offset` requests to such a child and skips bitmap
+    /// shifting its already-scrolled content.
+    ///
+    /// [`View::content_size_hint`] alone does not make a view self-scrolling:
+    /// a view may know its content extent without owning a viewport.
+    ///
+    /// Default returns `false` (the owning window scrolls this view).
+    fn is_self_scrolling(&self) -> bool {
+        false
+    }
+
     /// Whether this view currently has focus.
     fn is_focused(&self) -> bool {
         self.state() & SF_FOCUSED != 0

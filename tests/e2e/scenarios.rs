@@ -11,8 +11,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::harness::{
-    expect_known_bug, wait_until, Attr, CheckFailure, Color, Grid, Harness, Rect80,
-    REACTION_TIMEOUT,
+    wait_until, Attr, CheckFailure, Color, Grid, Harness, Rect80, REACTION_TIMEOUT,
 };
 
 // ---------------------------------------------------------------------------
@@ -90,8 +89,8 @@ fn scenario_1_drag_leaves_no_underline_streaks() {
 /// under tmux: an arrow click moves one step, a track click jumps a page and a
 /// thumb drag moves further. #70 therefore does not reproduce for this window;
 /// this test is its acceptance test — any future failure means #70 is live
-/// again. The Editor frame scrollbar still fails and is covered by
-/// [`scenario_2b_scrollbars_expected_fail_70`].
+/// again. The Editor frame scrollbar is a passing regression guard, covered by
+/// [`scenario_2b_scrollbars_editor`].
 #[test]
 #[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
 fn scenario_2_scrollbars_scroll_demo() {
@@ -313,21 +312,22 @@ fn horizontal_shift(before: &str, after: &str) -> Option<usize> {
 }
 
 // ---------------------------------------------------------------------------
-// 2b — Editor vertical scrollbar (#70, reproduces)
+// 2b — Editor vertical scrollbar (#70, fixed)
 // ---------------------------------------------------------------------------
 
-/// On main `84407c3` #70 reproduces for the Editor vertical frame scrollbar:
-/// clicking the down arrow leaves the first visible code line unchanged, even
-/// though the Editor accepts typed input and page keys scroll it. Expected-fail
-/// until the frame scrollbar drives the self-scrolling Editor.
+/// Regression guard for #70 on the Editor frame: the vertical down arrow must
+/// scroll the self-scrolling Editor exactly one line, so the frame scrollbar and
+/// the editor viewport stay in sync.
 #[test]
 #[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
-fn scenario_2b_scrollbars_expected_fail_70() {
+fn scenario_2b_scrollbars_editor() {
     let Some(harness) = Harness::start() else {
         return;
     };
 
-    expect_known_bug("#70", || check_editor_scrollbar(&harness));
+    if let Err(failure) = check_editor_scrollbar(&harness) {
+        panic!("editor frame scrollbar did not scroll the editor: {failure:?}");
+    }
 }
 
 fn check_editor_scrollbar(harness: &Harness) -> Result<(), CheckFailure> {
@@ -478,6 +478,11 @@ fn check_editor_background(harness: &Harness) -> Result<String, CheckFailure> {
 
     let after = harness.capture();
     let scrolled = after.row_text(interior.y) != reference;
+    if !scrolled {
+        return Err(CheckFailure::Reproduced(
+            "the editor did not scroll; the background check would be vacuous".to_owned(),
+        ));
+    }
     let holes: Vec<(u16, u16, Color)> = interior_cells(interior)
         .filter(|(x, y)| after.bg_at(*x, *y) != majority)
         .map(|(x, y)| (x, y, after.bg_at(x, y)))

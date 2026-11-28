@@ -58,21 +58,33 @@ impl Container {
                 let col = mouse.column;
                 let row = mouse.row;
 
-                // Mouse capture: Drag/Up events go to focused child if it is
-                // currently dragging or resizing (regardless of hit-test).
+                // Mouse capture: Drag/Up events go to the child that owns the
+                // gesture — the focused child or any child that set
+                // SF_DRAGGING/SF_RESIZING — regardless of hit-testing. The
+                // second lookup lets an embedded scrollbar in a non-focused
+                // ListBox keep the pointer after it leaves the column.
                 if matches!(
                     mouse.kind,
                     crossterm::event::MouseEventKind::Drag(_)
                         | crossterm::event::MouseEventKind::Up(_)
                 ) {
-                    if let Some(idx) = self.focused {
+                    let focused_dragging = self.focused.is_some_and(|idx| {
+                        self.children
+                            .get(idx)
+                            .is_some_and(|child| child.state() & (SF_DRAGGING | SF_RESIZING) != 0)
+                    });
+                    let capture = if focused_dragging {
+                        self.focused
+                    } else {
+                        (0..self.children.len())
+                            .rev()
+                            .find(|&i| self.children[i].state() & (SF_DRAGGING | SF_RESIZING) != 0)
+                    };
+                    if let Some(idx) = capture {
                         if idx < self.children.len() {
-                            let st = self.children[idx].state();
-                            if st & (SF_DRAGGING | SF_RESIZING) != 0 {
-                                self.children[idx].handle_event(event);
-                                if event.is_cleared() {
-                                    return;
-                                }
+                            self.children[idx].handle_event(event);
+                            if event.is_cleared() {
+                                return;
                             }
                         }
                     }

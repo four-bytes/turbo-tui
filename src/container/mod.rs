@@ -366,11 +366,20 @@ fn grow_child_bounds(child: Rect, mode: GrowMode, dx: i32, dy: i32, dw: i32, dh:
     Rect::new(clamp_u16(x), clamp_u16(y), clamp_u16(w), clamp_u16(h))
 }
 
+/// Clamp an `i64` rectangle coordinate into the `u16` range before narrowing.
+///
+/// The proportional math in [`relative_child_bounds`] multiplies two u16-sized
+/// values, so the quotient can exceed `i32::MAX` even though the result is a
+/// valid rectangle coordinate. Clamping in `i64` first prevents a wrapping cast
+/// from collapsing the rectangle.
+fn clamp_u16_from_i64(value: i64) -> u16 {
+    u16::try_from(value.max(0)).unwrap_or(u16::MAX)
+}
+
 /// Map a child rectangle proportionally from the old to the new container rect.
 ///
 /// Returns `None` when the old container has no extent, in which case the
 /// caller falls back to the per-edge grow path.
-#[allow(clippy::cast_possible_truncation)]
 fn relative_child_bounds(child: Rect, old: Rect, new: Rect) -> Option<Rect> {
     if old.width == 0 || old.height == 0 {
         return None;
@@ -384,14 +393,13 @@ fn relative_child_bounds(child: Rect, old: Rect, new: Rect) -> Option<Rect> {
     let rel_x = i64::from(child.x) - i64::from(old.x);
     let rel_y = i64::from(child.y) - i64::from(old.y);
 
-    // The multiplications run in `i64` to avoid an `i32` overflow for large
-    // (u16-sized) rectangles. After the division the quotient is bounded by a
-    // u16 rect, so the narrowing cast back to `i32` is safe.
+    // The multiplications run in `i64`; the quotient is clamped before it is
+    // narrowed, because it may exceed `i32::MAX` for large u16 rectangles.
     Some(Rect::new(
-        clamp_u16((i64::from(new.x) + rel_x * new_w / old_w) as i32),
-        clamp_u16((i64::from(new.y) + rel_y * new_h / old_h) as i32),
-        clamp_u16((i64::from(child.width) * new_w / old_w) as i32),
-        clamp_u16((i64::from(child.height) * new_h / old_h) as i32),
+        clamp_u16_from_i64(i64::from(new.x) + rel_x * new_w / old_w),
+        clamp_u16_from_i64(i64::from(new.y) + rel_y * new_h / old_h),
+        clamp_u16_from_i64(i64::from(child.width) * new_w / old_w),
+        clamp_u16_from_i64(i64::from(child.height) * new_h / old_h),
     ))
 }
 
@@ -1305,6 +1313,66 @@ mod tests {
             vec!["mouse"],
             "dragging child must capture drag event"
         );
+    }
+
+    #[test]
+    fn test_container_mouse_capture_follows_dragging_non_focused_child() {
+        // An embedded scrollbar in a non-focused ListBox sets SF_DRAGGING on
+        // its own view; the container must route the gesture to that child,
+        // not only to the focused one.
+        let mut group = Container::new(Rect::new(0, 0, 80, 40));
+        group.add(Box::new(TestView::with_options(
+            Rect::new(0, 0, 10, 5),
+            OF_SELECTABLE,
+        )));
+        group.add(Box::new(TestView::with_options(
+            Rect::new(20, 20, 10, 5),
+            OF_SELECTABLE,
+        )));
+        group.set_focus_to(0);
+
+        let st = group.child_at(1).unwrap().state();
+        group.child_at_mut(1).unwrap().set_state(st | SF_DRAGGING);
+
+        let mut event = mouse_event_at(50, 30, MouseEventKind::Drag(MouseButton::Left));
+        group.handle_event(&mut event);
+
+        let dragging = group
+            .child_at(1)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TestView>()
+            .unwrap();
+        let focused = group
+            .child_at(0)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TestView>()
+            .unwrap();
+        assert_eq!(
+            dragging.events(),
+            vec!["mouse"],
+            "non-focused dragging child must keep the pointer"
+        );
+        assert!(
+            focused.events().is_empty(),
+            "focused but idle child must not receive the drag"
+        );
+    }
+
+    #[test]
+    fn test_relative_child_bounds_clamps_large_quotient() {
+        // width * new_w overflows i32 (but not i64); the result must be
+        // clamped before narrowing instead of wrapping to a negative value.
+        let mapped = relative_child_bounds(
+            Rect::new(0, 0, u16::MAX, 1),
+            Rect::new(0, 0, 1, 1),
+            Rect::new(0, 0, u16::MAX, 1),
+        )
+        .expect("old rect has extent");
+
+        assert_eq!(mapped.x, 0);
+        assert_eq!(mapped.width, u16::MAX);
     }
 
     #[test]

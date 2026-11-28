@@ -74,30 +74,7 @@ impl Editor {
             highlighter: Box::new(PlainTextHighlighter),
         }
     }
-
-    /// Set the grow mode used when the owning container is resized.
-    ///
-    /// Defaults to [`GrowMode::GROW_HI_X`]`|`[`GrowMode::GROW_HI_Y`] so the
-    /// editor fills its window interior.
-    #[must_use]
-    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
-        self.base.set_grow_mode(mode);
-        self
-    }
-
-    /// Load a file into the editor.
-    ///
-    /// Sets the file path and reads the contents. The memo text is replaced
-    /// with the file contents. If the file cannot be read, the editor is
-    /// returned unchanged (no error — use `load()` for fallible loading).
-    ///
-    /// This is a convenience for the Builder Lite pattern:
-    ///
-    /// ```ignore
-    /// let editor = Editor::new(Rect::new(0, 0, 40, 10))
-    ///     .with_file("src/main.rs")
-    ///     .unwrap_or_else(|_| Editor::new(Rect::new(0, 0, 40, 10)));
-    /// ```
+    /// Create an editor that loads the given file.
     ///
     /// # Errors
     ///
@@ -273,6 +250,14 @@ impl Editor {
         let visible_lines = usize::from(bounds.height);
         let scroll = self.memo.scroll();
 
+        // Own the whole visible area before drawing any text. Every interior
+        // cell must carry the editor background — empty lines, the tail after
+        // a short line and the rows below the last buffer line included.
+        // Painting only the cells that hold text (or filling them with a
+        // height-sized span) leaves the window background visible after a
+        // resize or scroll (#73).
+        canvas.fill(draw_area, ' ', base_style);
+
         // Draw highlighted lines
         let max_visible = self.memo.line_count().saturating_sub(scroll.0);
         for i in 0..visible_lines.min(max_visible) {
@@ -292,12 +277,7 @@ impl Editor {
                 };
 
                 if visible_part.is_empty() {
-                    // Fill empty line with background
-                    for col in bounds.x..bounds.x + u16::try_from(visible_lines).unwrap_or(0) {
-                        if col >= clip.x && col < clip.x + clip.width {
-                            canvas.put_char(col, row, ' ', base_style, clip);
-                        }
-                    }
+                    // Already covered by the interior fill above.
                     continue;
                 }
 
@@ -314,33 +294,6 @@ impl Editor {
                     {
                         x = x.saturating_add(token.len() as u16);
                     }
-                }
-
-                // Fill remainder of line with background
-                let text_width = visible_part.len();
-                let visible_width = usize::from(bounds.width);
-                if text_width < visible_width {
-                    let fill_start = bounds.x + u16::try_from(text_width).unwrap_or(0);
-                    let fill_end = bounds.x + u16::try_from(visible_width).unwrap_or(0);
-                    for col in fill_start..fill_end {
-                        if col >= clip.x && col < clip.x + clip.width {
-                            canvas.put_char(col, row, ' ', base_style, clip);
-                        }
-                    }
-                }
-            }
-        }
-
-        // Fill remaining empty rows
-        let drawn = visible_lines.min(max_visible);
-        for i in drawn..visible_lines {
-            let row = bounds.y + u16::try_from(i).unwrap_or(0);
-            if row < clip.y || row >= clip.y + clip.height {
-                continue;
-            }
-            for col in bounds.x..bounds.x + u16::try_from(visible_lines).unwrap_or(0) {
-                if col >= clip.x && col < clip.x + clip.width {
-                    canvas.put_char(col, row, ' ', base_style, clip);
                 }
             }
         }
@@ -453,7 +406,7 @@ impl View for Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::Buffer;
+    use crate::core::{Buffer, Color, Style};
     use crate::view::SF_VISIBLE;
     use crossterm::event::{KeyEvent, KeyEventKind, KeyEventState};
 
@@ -617,5 +570,32 @@ mod tests {
             Rect::new(0, 0, 30, 10),
         );
         // Should not panic
+    }
+
+    #[test]
+    fn test_editor_draw_fills_empty_and_below_last_line_cells() {
+        // A landscape interior (width > height) with a blank line and fewer
+        // buffer lines than rows is the #73 resize regression: the editor must
+        // still paint every one of those cells with its own background.
+        let bounds = Rect::new(0, 0, 30, 10);
+        let mut editor = Editor::new(bounds);
+        editor.memo = Memo::new(bounds).with_text("One\n\nThree");
+        editor.set_state(editor.state() | SF_FOCUSED);
+
+        let mut buf = Buffer::empty(bounds);
+        // Anything the editor leaves untouched keeps this foreign background.
+        buf.set_style(bounds, Style::default().bg(Color::Rgb(1, 2, 3)));
+        editor.draw(&mut crate::canvas::CellCanvas::new(&mut buf), bounds);
+
+        let expected = theme::with_current(|t| t.memo_focused.bg.unwrap_or(Color::Reset));
+        for y in 0..bounds.height {
+            for x in 0..bounds.width {
+                assert_eq!(
+                    buf[(x, y)].bg,
+                    expected,
+                    "cell ({x},{y}) must carry the editor background, not a stale one"
+                );
+            }
+        }
     }
 }

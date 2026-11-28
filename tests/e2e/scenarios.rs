@@ -400,21 +400,24 @@ fn line_index(row: &str, known: &[&str]) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// 3 — editor black holes (#73)
+// 3 — editor black holes (#73) — promoted with the interior-fill fix
 // ---------------------------------------------------------------------------
 
 #[test]
 #[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
-fn scenario_3_editor_no_black_holes_expected_fail_73() {
+fn scenario_3_editor_no_black_holes() {
     let Some(harness) = Harness::start() else {
         return;
     };
 
-    // The black holes are not `Color::Default` in the Dark theme: scrolled
-    // cells fall back to the window background `Rgb(30, 30, 30)` instead of the
-    // editor's `Ansi(4)`. The check therefore compares every interior cell with
-    // the majority background, not only against `Color::Default`.
-    expect_known_bug("73", || check_editor_background(&harness).map(|_| ()));
+    // The check compares every interior cell with the majority background, not
+    // only against `Color::Default`, because the Dark theme's holes were the
+    // window background `Rgb(30, 30, 30)` instead of the editor's `Ansi(4)`.
+    match check_editor_background(&harness) {
+        Ok(summary) => println!("scenario 3 (#73): {summary}"),
+        Err(CheckFailure::Reproduced(reason)) => panic!("#73 reproduced: {reason}"),
+        Err(CheckFailure::Setup(reason)) => panic!("scenario 3 setup: {reason}"),
+    }
 }
 
 fn check_editor_background(harness: &Harness) -> Result<String, CheckFailure> {
@@ -792,9 +795,10 @@ fn scenario_6_menu_switches_theme_by_mouse_and_keyboard() {
         .iter()
         .position(|theme| theme == &themes[2])
         .expect("third theme must exist");
-    // Cascade, Close, Close All, then the theme rows; separators are skipped by
-    // the menu selection and the opening Down already lands on Cascade.
-    for _ in 0..(4 + keyboard_index) {
+    // The opening Down already lands on Cascade, the first entry. From there
+    // Close, Close All and the theme rows follow; separators are skipped by the
+    // menu selection, so the third theme is 3 + index entries down.
+    for _ in 0..(3 + keyboard_index) {
         harness.send_key("Down");
         std::thread::sleep(Duration::from_millis(40));
     }
@@ -970,9 +974,39 @@ fn scenario_8_editor_resize_fills_interior() {
         grown.width
     );
 
+    // Scroll to the end of the buffer and then maximize: the viewport reaches
+    // the blank line at `examples/demo.rs:499` and has rows below the last
+    // buffer line. Both used to keep the window background, which is the same
+    // empty-line/past-end path as #73.
+    harness.click(shrunk.x + shrunk.width / 2, shrunk.y + shrunk.height / 2);
+    for _ in 0..40 {
+        harness.send_key("PageDown");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    let grid = harness.capture();
+    let before_zoom = grid
+        .window_rect(EDITOR_TITLE)
+        .expect("editor frame not found before maximizing");
+    let maximize_x = (before_zoom.x..=before_zoom.right())
+        .rev()
+        .find(|&x| {
+            grid.cell(x, before_zoom.y)
+                .is_some_and(|cell| matches!(cell.symbol.as_str(), "□" | "◻"))
+        })
+        .unwrap_or_else(|| panic!("maximize gadget not found on {before_zoom:?}"));
+    harness.click(maximize_x, before_zoom.y);
+    std::thread::sleep(Duration::from_millis(300));
+    let (zoomed, zoomed_majority) = assert_editor_fills_interior(&harness, "maximized-at-end");
+    assert!(
+        zoomed.height > shrunk.height,
+        "maximized interior {zoomed:?} is not taller than the shrunk interior {shrunk:?}"
+    );
+
     println!(
         "scenario 8: inner initial={inner:?} ({initial_majority:?}) \
-         grown={grown:?} ({grown_majority:?}) shrunk={shrunk:?} ({shrunk_majority:?})"
+         grown={grown:?} ({grown_majority:?}) shrunk={shrunk:?} ({shrunk_majority:?}) \
+         zoomed={zoomed:?} ({zoomed_majority:?})"
     );
 }
 
@@ -981,7 +1015,8 @@ fn scenario_8_editor_resize_fills_interior() {
 ///
 /// A hole is any interior cell whose background differs from the interior's
 /// majority background. This is the resize regression: a window-background
-/// column appears when the editor does not grow with the interior.
+/// column appears when the editor does not grow with the interior, and empty
+/// lines or rows below the last buffer line keep the window background (#73).
 fn assert_editor_fills_interior(harness: &Harness, label: &str) -> (Rect80, Color) {
     let grid = harness.capture();
     let outer = grid

@@ -510,11 +510,13 @@ impl Window {
     /// Set the scroll offset directly.
     ///
     /// Clamps to valid range based on content size vs interior size.
-    /// Also syncs scrollbar values.
+    /// Also syncs scrollbar values and forwards the offset to a self-scrolling
+    /// child (Editor, Memo), so the viewport and the thumb cannot drift apart.
     pub fn set_scroll_offset(&mut self, x: i32, y: i32) {
         let (max_x, max_y) = self.max_scroll_offset();
         self.scroll_offset = (x.clamp(0, max_x), y.clamp(0, max_y));
         self.sync_scrollbars_from_offset();
+        self.forward_offset_to_children();
     }
 
     /// Get the logical content size if explicitly set.
@@ -591,13 +593,15 @@ impl Window {
         // the viewport, otherwise the scrollbar range collapses to zero and the
         // frame scrollbar cannot drive the child (#70).
         let mut size = self.content_size;
-        if let Some(child) = self.interior.child_at(0) {
-            if let Some((w, h)) = child.content_size_hint() {
-                size = Some(match size {
-                    Some((explicit_w, explicit_h)) => (explicit_w.max(w), explicit_h.max(h)),
-                    None => (w, h),
-                });
-            }
+        let hint = self
+            .self_scrolling_child_index()
+            .and_then(|idx| self.interior.child_at(idx))
+            .and_then(View::content_size_hint);
+        if let Some((w, h)) = hint {
+            size = Some(match size {
+                Some((explicit_w, explicit_h)) => (explicit_w.max(w), explicit_h.max(h)),
+                None => (w, h),
+            });
         }
         if let Some(size) = size {
             return size;
@@ -681,39 +685,57 @@ impl Window {
             self.scroll_offset.0 = sb.value();
         }
 
-        // Notify children — if any child is self-scrolling, it handles
-        // the scroll offset internally and we skip bitmap-shifting.
-        let mut any_self_scrolling = false;
+        self.forward_offset_to_children();
+    }
+
+    /// Notify the self-scrolling child of the current `scroll_offset`.
+    ///
+    /// Scrollbar clicks, the wheel and `set_scroll_offset` all go through this
+    /// one path, so the thumb and the child's viewport cannot drift apart.
+    fn forward_offset_to_children(&mut self) {
         let (sx, sy) = self.scroll_offset;
-        for i in 0..self.interior.child_count() {
-            if let Some(child) = self.interior.child_at_mut(i) {
-                if child.scroll_to(sx, sy) {
-                    any_self_scrolling = true;
-                }
-            }
+        let Some(idx) = self.self_scrolling_child_index() else {
+            self.self_scrolling = false;
+            return;
+        };
+        if let Some(child) = self.interior.child_at_mut(idx) {
+            child.scroll_to(sx, sy);
         }
-        self.self_scrolling = any_self_scrolling;
+        self.self_scrolling = true;
+    }
+
+    /// Index of the child that owns its viewport, if any.
+    ///
+    /// The window does not assume the self-scrolling child is first: any
+    /// position is valid, and later siblings may be added before it.
+    fn self_scrolling_child_index(&self) -> Option<usize> {
+        (0..self.interior.child_count()).find(|&i| {
+            self.interior
+                .child_at(i)
+                .is_some_and(View::is_self_scrolling)
+        })
     }
 
     /// Mirror a self-scrolling child (Editor, Memo) into the window offset and
     /// frame scrollbars.
     ///
-    /// A child that reports a `content_size_hint()` owns its viewport: it scrolls
-    /// itself on key and wheel input. Reading its `scroll_position()` after every
-    /// event keeps the frame scrollbars in sync with what the child actually
+    /// A child that reports `is_self_scrolling()` owns its viewport: it scrolls
+    /// itself on key and wheel input. A mere `content_size_hint()` is not enough
+    /// — that only describes the content extent. Reading `scroll_position()` after
+    /// every event keeps the frame scrollbars in sync with what the child actually
     /// displays. The window is marked self-scrolling so `draw` does not bitmap-shift
     /// the already-scrolled child a second time. A position outside the scrollbar
     /// range is clamped and written back, so thumb and viewport cannot drift apart.
     fn sync_from_self_scrolling_child(&mut self) {
         let (max_x, max_y) = self.max_scroll_offset();
-        let Some(child) = self.interior.child_at_mut(0) else {
+        let Some(idx) = self.self_scrolling_child_index() else {
             self.self_scrolling = false;
             return;
         };
-        if child.content_size_hint().is_none() {
+        let Some(child) = self.interior.child_at_mut(idx) else {
             self.self_scrolling = false;
             return;
-        }
+        };
         let (cx, cy) = child.scroll_position();
         let clamped = (cx.clamp(0, max_x), cy.clamp(0, max_y));
         if clamped != (cx, cy) {
@@ -2345,6 +2367,105 @@ mod tests {
             win.interior().child_at(0).unwrap().scroll_position().1,
             1,
             "down arrow must reach the editor despite the explicit content size"
+        );
+    }
+
+    #[test]
+    fn test_window_set_scroll_offset_forwards_to_editor() {
+        setup_theme();
+        let mut win = Window::new(Rect::new(0, 0, 40, 12), "Editor").with_scrollbars(true, true);
+        win.add(Box::new(editor_with_scrollable_content()));
+
+        win.set_scroll_offset(3, 4);
+
+        assert_eq!(win.scroll_offset(), (3, 4));
+        assert_eq!(
+            win.interior().child_at(0).unwrap().scroll_position(),
+            (3, 4),
+            "set_scroll_offset must move the editor viewport, not only the thumb"
+        );
+        assert_eq!(win.frame().v_scrollbar().unwrap().value(), 4);
+        assert_eq!(win.frame().h_scrollbar().unwrap().value(), 3);
+    }
+
+    #[test]
+    fn test_window_editor_not_first_child_still_syncs() {
+        setup_theme();
+        let mut win = Window::new(Rect::new(0, 0, 40, 12), "Editor").with_scrollbars(true, true);
+        win.add(Box::new(StaticText::new(Rect::new(0, 0, 10, 1), "Label")));
+        win.add(Box::new(editor_with_scrollable_content()));
+
+        assert!(
+            win.frame().v_scrollbar().is_some_and(|sb| sb.max_val() > 0),
+            "the editor's hint must set the range even when it is not child 0"
+        );
+
+        for _ in 0..3 {
+            win.handle_event(&mut Event::key(KeyEvent::new(
+                KeyCode::PageDown,
+                KeyModifiers::NONE,
+            )));
+        }
+        let child_y = win.interior().child_at(1).unwrap().scroll_position().1;
+        assert!(child_y > 0, "PageDown must move the editor viewport");
+        assert_eq!(win.frame().v_scrollbar().unwrap().value(), child_y);
+        assert!(win.self_scrolling);
+    }
+
+    #[test]
+    fn test_window_hint_only_child_is_not_self_scrolling() {
+        setup_theme();
+
+        struct HintOnlyView {
+            base: ViewBase,
+        }
+
+        impl View for HintOnlyView {
+            fn id(&self) -> ViewId {
+                self.base.id()
+            }
+            fn bounds(&self) -> Rect {
+                self.base.bounds()
+            }
+            fn set_bounds(&mut self, bounds: Rect) {
+                self.base.set_bounds(bounds);
+            }
+            fn draw(&self, _canvas: &mut dyn Canvas, _clip: Rect) {}
+            fn handle_event(&mut self, event: &mut Event) {
+                event.handled = true;
+            }
+            fn state(&self) -> u16 {
+                self.base.state()
+            }
+            fn set_state(&mut self, state: u16) {
+                self.base.set_state(state);
+            }
+            fn content_size_hint(&self) -> Option<(u16, u16)> {
+                Some((100, 100))
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        let mut win = Window::new(Rect::new(0, 0, 40, 12), "Hint").with_scrollbars(true, true);
+        win.add(Box::new(HintOnlyView {
+            base: ViewBase::new(Rect::new(0, 0, 38, 10)),
+        }));
+
+        assert!(
+            !win.self_scrolling,
+            "a content_size_hint alone must not mark a view self-scrolling"
+        );
+        win.set_content_size(Some((100, 100)));
+        win.set_scroll_offset(2, 3);
+        assert_eq!(win.scroll_offset(), (2, 3));
+        assert!(
+            !win.self_scrolling,
+            "the window must keep scrolling this view itself"
         );
     }
 }

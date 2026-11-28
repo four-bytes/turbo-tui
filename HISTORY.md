@@ -16,6 +16,7 @@
 - `LinkLabel` no longer keeps the bold `link_hover` pen after the pointer leaves, the window moves, or focus changes; focus alone no longer selects the hover pen, so no cell keeps a stale hover underline/bold (Issue #68)
 - Link activation now works with a plain click as well as Ctrl+click; the demo reports the opener result in the status bar (Issue #68)
 - Added `TURBO_TUI_TRACE=<file>` framed terminal tracing (bytes + back-buffer symbols/modifiers/link ids) with a VT-model replay test and a `tests/fixtures/wt-trace.bin` capture hook; added a demo Control window with plain underlined text to separate Windows Terminal ghost underlines from turbo-tui bugs (Issue #68)
+- **Editor frame scrollbar inert (#70):** the window now derives the scrollbar range from the self-scrolling child's `content_size_hint()` and mirrors the child's `scroll_position()` into the frame scrollbars after every event, so arrow, track and thumb clicks drive the Editor and keyboard/wheel scrolling moves the thumb (both axes). The demo no longer pins the editor content size to the interior. `View::is_self_scrolling()` marks a viewport-owning child explicitly, independent of the child's position; `set_scroll_offset()` forwards to it like a scrollbar interaction.
 
 ## v0.5.0 — 2026-11-27
 
@@ -424,8 +425,3 @@
 - 397 tests passing, clippy pedantic clean, zero unsafe code
 
 [0.3.0]: https://github.com/four-bytes/turbo-tui/releases/tag/v0.3.0
-
-## [Unreleased]
-
-### Fixed
-- **Editor frame scrollbar inert (#70):** the window now derives the scrollbar range from the self-scrolling child's `content_size_hint()` and mirrors the child's `scroll_position()` into the frame scrollbars after every event, so arrow, track and thumb clicks drive the Editor and keyboard/wheel scrolling moves the thumb (both axes). The demo no longer pins the editor content size to the interior.

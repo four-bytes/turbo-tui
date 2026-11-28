@@ -90,7 +90,7 @@ fn scenario_1_drag_leaves_no_underline_streaks() {
 /// under tmux: an arrow click moves one step, a track click jumps a page and a
 /// thumb drag moves further. #70 therefore does not reproduce for this window;
 /// this test is its acceptance test — any future failure means #70 is live
-/// again. The Editor frame scrollbar still fails and is covered by
+/// again. The Editor frame scrollbar is a passing regression guard, covered by
 /// [`scenario_2b_scrollbars_editor`].
 #[test]
 #[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]

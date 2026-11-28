@@ -558,6 +558,10 @@ impl View for Memo {
         (self.scroll.1 as i32, self.scroll.0 as i32)
     }
 
+    fn is_self_scrolling(&self) -> bool {
+        true
+    }
+
     fn state(&self) -> u16 {
         self.base.state()
     }

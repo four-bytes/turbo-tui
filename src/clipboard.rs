@@ -1,13 +1,15 @@
 //! Clipboard support for text widgets.
 //!
-//! A text widget can always copy into a process-local clipboard. Where the
+//! A text widget can always copy into a thread-local clipboard. Where the
 //! terminal supports it, the same text is also written to the system clipboard
 //! with an OSC 52 sequence (`ESC ] 52 ; c ; <base64> BEL`). The sequence is
 //! queued here and drained by [`Terminal::flush`](crate::terminal::Terminal::flush)
 //! (and by [`TestTerminal::draw`](crate::terminal::TestTerminal::draw)), so the
-//! widget never needs access to the terminal writer itself.
+//! widget never needs access to the terminal writer itself. The turbo-tui event
+//! loop is single-threaded, so widgets copy and `Terminal::flush` drains the
+//! queue on the same thread.
 //!
-//! Paste reads the process-local clipboard. OSC 52 is write-only, so an external
+//! Paste reads the thread-local clipboard. OSC 52 is write-only, so an external
 //! clipboard cannot be read back without terminal-specific replies.
 //!
 //! # Support detection
@@ -153,7 +155,7 @@ pub fn copy(text: impl Into<String>) -> bool {
     })
 }
 
-/// Returns the process-local clipboard text, if any.
+/// Returns the thread-local clipboard text, if any.
 #[must_use]
 pub fn paste() -> Option<String> {
     STATE.with(|state| {

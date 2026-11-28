@@ -292,6 +292,15 @@ impl Memo {
         ranges
     }
 
+    /// Lines whose trailing line break is part of the selection.
+    #[must_use]
+    pub fn selection_line_breaks(&self) -> Vec<usize> {
+        let Some((start, end)) = self.selection() else {
+            return Vec::new();
+        };
+        (start.0..end.0).collect()
+    }
+
     /// The selected text, with `\n` between lines, or `None` when empty.
     #[must_use]
     pub fn selection_text(&self) -> Option<String> {
@@ -346,7 +355,10 @@ impl Memo {
             return;
         };
         let is_word = |slice: &str| {
-            !slice.is_empty() && slice.chars().all(|c| c.is_alphanumeric() || c == '_')
+            slice
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
         };
         if is_word(&text[start..end]) {
             while start > 0 {
@@ -450,7 +462,15 @@ impl Memo {
         segments[last] = format!("{}{after}", segments[last]);
         let caret_col = segments[last].len().saturating_sub(after.len());
         self.text.splice(line..=line, segments);
-        self.cursor = (line + last, caret_col);
+        let final_line = line + last;
+        let line_text = &self.text[final_line];
+        let snapped =
+            if Self::floor_grapheme(line_text, caret_col.min(line_text.len())) == caret_col {
+                caret_col
+            } else {
+                Self::next_grapheme(line_text, caret_col.min(line_text.len()))
+            };
+        self.cursor = (final_line, snapped);
         self.anchor = None;
         self.base.mark_dirty();
     }
@@ -743,6 +763,29 @@ impl View for Memo {
                 canvas.set_style(rect, selection_style);
             }
         }
+
+        // Highlight one cell just past the text for each selected line break.
+        for line in self.selection_line_breaks() {
+            if line < self.scroll.0 || line >= self.scroll.0 + visible_lines {
+                continue;
+            }
+            let row = bounds.y + u16::try_from(line - self.scroll.0).unwrap_or(0);
+            if row < clip.y || row >= clip.y + clip.height {
+                continue;
+            }
+            let line_len = self.text.get(line).map_or(0, String::len);
+            let scroll_col = self.display_column(line, self.scroll.1);
+            let end_total = self.display_column(line, line_len);
+            if end_total < scroll_col {
+                continue;
+            }
+            let end_col = end_total - scroll_col;
+            let x = bounds.x.saturating_add(u16::try_from(end_col).unwrap_or(0));
+            let rect = Rect::new(x, row, 1, 1).intersection(draw_area);
+            if !rect.is_empty() {
+                canvas.set_style(rect, selection_style);
+            }
+        }
     }
 
     fn handle_event(&mut self, event: &mut Event) {
@@ -846,12 +889,16 @@ impl Memo {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
 
         match key.code {
-            KeyCode::Char('a' | 'A') if ctrl => self.select_all(),
+            KeyCode::Char('a' | 'A') if ctrl => {
+                self.select_all();
+                self.scroll_to_cursor();
+            }
             KeyCode::Char('c' | 'C') | KeyCode::Insert if ctrl => {
                 self.copy_selection();
             }
             KeyCode::Char('x' | 'X') if ctrl => {
                 self.cut_selection();
+                self.scroll_to_cursor();
             }
             KeyCode::Char('v' | 'V') if ctrl => {
                 self.paste_clipboard();
@@ -861,6 +908,7 @@ impl Memo {
             }
             KeyCode::Delete if shift => {
                 self.cut_selection();
+                self.scroll_to_cursor();
             }
             KeyCode::Char(c) if !ctrl && !alt => {
                 self.delete_selection();
@@ -894,16 +942,8 @@ impl Memo {
                 self.cursor_down();
                 self.scroll_to_cursor();
             }
-            KeyCode::Left => {
-                self.prepare_move(shift);
-                self.cursor_left();
-                self.scroll_to_cursor();
-            }
-            KeyCode::Right => {
-                self.prepare_move(shift);
-                self.cursor_right();
-                self.scroll_to_cursor();
-            }
+            KeyCode::Left => self.move_horizontal(shift, true),
+            KeyCode::Right => self.move_horizontal(shift, false),
             KeyCode::Home => {
                 self.prepare_move(shift);
                 self.cursor_home();
@@ -925,6 +965,28 @@ impl Memo {
             _ => return false,
         }
         true
+    }
+
+    /// Moves the caret horizontally, collapsing an active selection first
+    /// unless the move extends it.
+    fn move_horizontal(&mut self, shift: bool, left: bool) {
+        if shift {
+            self.begin_extend();
+            if left {
+                self.cursor_left();
+            } else {
+                self.cursor_right();
+            }
+        } else if let Some((start, end)) = self.selection() {
+            self.cursor = if left { start } else { end };
+            self.anchor = None;
+            self.base.mark_dirty();
+        } else if left {
+            self.cursor_left();
+        } else {
+            self.cursor_right();
+        }
+        self.scroll_to_cursor();
     }
 
     /// Clears or keeps the anchor depending on whether the move extends.
@@ -1656,6 +1718,10 @@ mod tests {
         let mut event = key_event(KeyCode::Right, KeyModifiers::empty());
         memo.handle_event(&mut event);
         assert!(!memo.has_selection());
+        assert_eq!(memo.cursor(), (0, 2));
+
+        let mut event = key_event(KeyCode::Right, KeyModifiers::empty());
+        memo.handle_event(&mut event);
         assert_eq!(memo.cursor(), (0, 3));
     }
 
@@ -1903,5 +1969,108 @@ mod tests {
         memo.cursor = (0, 9); // before 'b'
 
         assert_eq!(memo.cursor_position(), Some(Position::new(3, 0)));
+    }
+
+    #[test]
+    fn test_memo_plain_arrows_collapse_selection() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello");
+        memo.anchor = Some((0, 4));
+        memo.cursor = (0, 1);
+
+        let mut event = key_event(KeyCode::Left, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+        assert_eq!(memo.cursor(), (0, 1));
+        assert!(!memo.has_selection());
+
+        memo.anchor = Some((0, 1));
+        memo.cursor = (0, 4);
+        let mut event = key_event(KeyCode::Right, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+        assert_eq!(memo.cursor(), (0, 4));
+        assert!(!memo.has_selection());
+    }
+
+    #[test]
+    fn test_memo_selection_line_breaks() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("ab\ncd");
+        memo.anchor = Some((0, 2));
+        memo.cursor = (1, 0);
+        assert_eq!(memo.selection_line_breaks(), vec![0]);
+
+        memo.anchor = Some((0, 0));
+        memo.cursor = (0, 2);
+        assert!(memo.selection_line_breaks().is_empty());
+    }
+
+    #[test]
+    fn test_memo_draw_selection_newline_band() {
+        let mut memo = Memo::new(Rect::new(0, 0, 10, 2)).with_text("ab\ncd");
+        memo.set_state(memo.state() | SF_FOCUSED);
+        memo.anchor = Some((0, 2));
+        memo.cursor = (1, 0);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 2));
+        memo.draw(
+            &mut crate::canvas::CellCanvas::new(&mut buf),
+            Rect::new(0, 0, 10, 2),
+        );
+
+        assert_eq!(buf[(2, 0)].bg, crate::core::Color::Cyan);
+        assert_eq!(buf[(0, 0)].bg, crate::core::Color::Blue);
+    }
+
+    #[test]
+    fn test_memo_select_word_includes_combining_marks() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("cafe\u{301} x");
+        memo.select_word_at(0, 0);
+        assert_eq!(memo.selection_text().as_deref(), Some("cafe\u{301}"));
+    }
+
+    #[test]
+    fn test_memo_paste_snaps_caret_to_grapheme_boundary() {
+        clipboard::clear();
+        clipboard::copy("\u{1F469}\u{200D}");
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("\u{1F469}");
+        memo.cursor = (0, 0);
+
+        memo.paste_clipboard();
+        assert_eq!(memo.text(), "\u{1F469}\u{200D}\u{1F469}");
+        assert_eq!(memo.cursor(), (0, 11));
+
+        let mut event = key_event(KeyCode::Backspace, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+        assert_eq!(memo.text(), "");
+
+        clipboard::clear();
+    }
+
+    #[test]
+    fn test_memo_ctrl_a_scrolls_to_cursor() {
+        let mut memo = Memo::new(Rect::new(0, 0, 10, 3)).with_text("l0\nl1\nl2\nl3\nl4\nl5");
+        memo.cursor = (0, 0);
+        memo.scroll = (0, 0);
+
+        let mut event = key_event(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.cursor(), (5, 2));
+        assert!(memo.scroll().0 > 0);
+        assert!(memo.scroll().0 + 3 > 5);
+    }
+
+    #[test]
+    fn test_memo_cut_scrolls_caret_into_view() {
+        clipboard::clear();
+        let mut memo = Memo::new(Rect::new(0, 0, 10, 3)).with_text("l0\nl1\nl2\nl3\nl4\nl5");
+        memo.anchor = Some((5, 0));
+        memo.cursor = (5, 2);
+        memo.scroll = (0, 0);
+
+        let mut event = key_event(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.cursor(), (5, 0));
+        assert!(memo.scroll().0 > 0);
+        clipboard::clear();
     }
 }

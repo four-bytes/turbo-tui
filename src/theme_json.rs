@@ -558,6 +558,55 @@ impl Default for InputLineSection {
     }
 }
 
+/// Selection pen for `Memo`/`Editor`.
+///
+/// Applied as a patch over already-drawn text, so both colors are optional:
+/// when absent, the underlying foreground/background survives (e.g. syntax
+/// highlighting under the selection band).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectionStyleValue {
+    /// Foreground color; `None` keeps the text color.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fg: Option<ColorValue>,
+    /// Background color; `None` keeps the cell background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bg: Option<ColorValue>,
+    /// Bold modifier.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub bold: bool,
+    /// Underline modifier.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub underline: bool,
+}
+
+impl SelectionStyleValue {
+    fn to_style(&self) -> Style {
+        let mut style = Style::default();
+        if let Some(fg) = self.fg.as_ref().and_then(ColorValue::to_color) {
+            style = style.fg(fg);
+        }
+        if let Some(bg) = self.bg.as_ref().and_then(ColorValue::to_color) {
+            style = style.bg(bg);
+        }
+        if self.bold {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        if self.underline {
+            style = style.add_modifier(Modifier::UNDERLINED);
+        }
+        style
+    }
+
+    fn from_style(style: Style) -> Self {
+        Self {
+            fg: style.fg.map(ColorValue::from_color),
+            bg: style.bg.map(ColorValue::from_color),
+            bold: style.add_modifier.contains(Modifier::BOLD),
+            underline: style.add_modifier.contains(Modifier::UNDERLINED),
+        }
+    }
+}
+
 /// `Memo` styles (multi-line text editor).
 ///
 /// # JSON Example
@@ -565,7 +614,8 @@ impl Default for InputLineSection {
 /// ```json
 /// {
 ///   "normal": { "fg": "Yellow", "bg": "Blue" },
-///   "focused": { "fg": "White", "bg": "Blue", "bold": true }
+///   "focused": { "fg": "White", "bg": "Blue", "bold": true },
+///   "selection": { "bg": "Cyan" }
 /// }
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -577,11 +627,11 @@ pub struct MemoSection {
     /// Selected text style, patched over the text pen (background only keeps
     /// syntax foreground colours and modifiers).
     #[serde(default = "default_memo_selection")]
-    pub selection: StyleValue,
+    pub selection: SelectionStyleValue,
 }
 
-fn default_memo_selection() -> StyleValue {
-    StyleValue::from_style(Style::default().bg(Color::Cyan))
+fn default_memo_selection() -> SelectionStyleValue {
+    SelectionStyleValue::from_style(Style::default().bg(Color::Cyan))
 }
 
 impl Default for MemoSection {
@@ -1008,7 +1058,7 @@ impl ThemeData {
             memo: MemoSection {
                 normal: StyleValue::from_style(theme.memo_normal),
                 focused: StyleValue::from_style(theme.memo_focused),
-                selection: StyleValue::from_style(theme.memo_selection),
+                selection: SelectionStyleValue::from_style(theme.memo_selection),
             },
             scrollbar: ScrollbarSection {
                 track: StyleValue::from_style(theme.scrollbar_track),
@@ -1629,6 +1679,42 @@ mod tests {
                 "legacy theme default for '{name}' must be underlined"
             );
         }
+    }
+
+    #[test]
+    fn test_legacy_theme_without_memo_selection_uses_default() {
+        let path = std::path::Path::new("themes/turbo-vision.json");
+        if !path.exists() {
+            // Skip in CI environments where themes/ may not exist
+            return;
+        }
+        let data = ThemeData::load_from_file(path)
+            .unwrap_or_else(|e| panic!("Failed to load turbo-vision.json: {e}"));
+
+        // Simulate a legacy theme file that predates the memo selection pen.
+        let mut value = serde_json::to_value(&data).expect("Should serialize");
+        value
+            .get_mut("memo")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("memo section serializes to object")
+            .remove("selection");
+
+        let legacy: ThemeData = serde_json::from_value(value).expect("Should deserialize");
+        let theme = legacy.to_theme();
+        assert_eq!(
+            theme.memo_selection,
+            crate::theme::Theme::turbo_vision().memo_selection
+        );
+    }
+
+    #[test]
+    fn test_memo_selection_roundtrip_keeps_inherited_foreground() {
+        let theme = Theme::turbo_vision();
+        let data = ThemeData::from_theme(&theme, "t");
+        assert!(data.memo.selection.fg.is_none());
+        let restored = data.to_theme();
+        assert_eq!(restored.memo_selection.fg, None);
+        assert_eq!(restored.memo_selection.bg, Some(Color::Cyan));
     }
 
     #[test]

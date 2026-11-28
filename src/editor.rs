@@ -325,6 +325,29 @@ impl Editor {
                 canvas.set_style(rect, selection_style);
             }
         }
+
+        // Highlight one cell just past the text for each selected line break.
+        for line in self.memo.selection_line_breaks() {
+            if line < scroll.0 || line >= scroll.0 + visible_lines {
+                continue;
+            }
+            let row = bounds.y + u16::try_from(line - scroll.0).unwrap_or(0);
+            if row < clip.y || row >= clip.y + clip.height {
+                continue;
+            }
+            let line_len = self.memo.lines().get(line).map_or(0, String::len);
+            let scroll_col = self.memo.display_column(line, scroll.1);
+            let end_total = self.memo.display_column(line, line_len);
+            if end_total < scroll_col {
+                continue;
+            }
+            let end_col = end_total - scroll_col;
+            let x = bounds.x.saturating_add(u16::try_from(end_col).unwrap_or(0));
+            let rect = Rect::new(x, row, 1, 1).intersection(draw_area);
+            if !rect.is_empty() {
+                canvas.set_style(rect, selection_style);
+            }
+        }
     }
 
     /// Check if the cursor is visible (no overlays active).
@@ -660,5 +683,19 @@ mod tests {
             Color::Blue,
             "unselected cells keep the editor background"
         );
+    }
+
+    #[test]
+    fn test_editor_draw_selection_newline_band() {
+        let bounds = Rect::new(0, 0, 10, 2);
+        let mut editor = Editor::new(bounds);
+        editor.memo = Memo::new(bounds).with_text("ab\ncd");
+        editor.set_state(editor.state() | SF_FOCUSED);
+        editor.memo_mut().select_all();
+
+        let mut buf = Buffer::empty(bounds);
+        editor.draw(&mut crate::canvas::CellCanvas::new(&mut buf), bounds);
+
+        assert_eq!(buf[(2, 0)].bg, Color::Cyan);
     }
 }

@@ -568,10 +568,10 @@ impl<W: Write> Terminal<W> {
         trace.file.flush()
     }
 
-    /// Emits the cells that differ between the back and the front buffer.
+    /// Emits queued OSC 52 clipboard writes first, then the cells that differ
+    /// between the back and the front buffer.
     ///
-    /// When hyperlinks are enabled, linked cells are wrapped in OSC 8
-    /// sequences; otherwise the output is byte-identical to a plain redraw.
+    /// When hyperlinks are enabled, linked cells are wrapped in OSC 8 sequences.
     ///
     /// # Errors
     ///

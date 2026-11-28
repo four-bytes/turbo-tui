@@ -574,6 +574,14 @@ pub struct MemoSection {
     pub normal: StyleValue,
     /// Focused text style.
     pub focused: StyleValue,
+    /// Selected text style, patched over the text pen (background only keeps
+    /// syntax foreground colours and modifiers).
+    #[serde(default = "default_memo_selection")]
+    pub selection: StyleValue,
+}
+
+fn default_memo_selection() -> StyleValue {
+    StyleValue::from_style(Style::default().bg(Color::Cyan))
 }
 
 impl Default for MemoSection {
@@ -586,6 +594,7 @@ impl Default for MemoSection {
                     .bg(Color::Blue)
                     .add_modifier(Modifier::BOLD),
             ),
+            selection: default_memo_selection(),
         }
     }
 }
@@ -856,6 +865,7 @@ impl ThemeData {
 
             memo_normal: self.memo.normal.to_style(),
             memo_focused: self.memo.focused.to_style(),
+            memo_selection: self.memo.selection.to_style(),
 
             scrollbar_track: self.scrollbar.track.to_style(),
             scrollbar_track_hover: self.scrollbar.track_hover.to_style(),
@@ -998,6 +1008,7 @@ impl ThemeData {
             memo: MemoSection {
                 normal: StyleValue::from_style(theme.memo_normal),
                 focused: StyleValue::from_style(theme.memo_focused),
+                selection: StyleValue::from_style(theme.memo_selection),
             },
             scrollbar: ScrollbarSection {
                 track: StyleValue::from_style(theme.scrollbar_track),

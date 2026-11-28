@@ -28,7 +28,7 @@ use crate::canvas::{Bevel, Canvas};
 use crate::command::CommandId;
 use crate::core::Rect;
 use crate::theme;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
 use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
 use std::any::Any;
 
@@ -90,6 +90,15 @@ impl Button {
     #[must_use]
     pub fn label(&self) -> &str {
         &self.label
+    }
+
+    /// Set the grow mode used when the owning container is resized.
+    ///
+    /// Buttons default to [`GrowMode::NONE`] and keep their size.
+    #[must_use]
+    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+        self.base.set_grow_mode(mode);
+        self
     }
 
     /// Get the command that this button emits.
@@ -218,6 +227,14 @@ impl View for Button {
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

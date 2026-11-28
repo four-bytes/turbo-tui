@@ -13,7 +13,7 @@ use std::any::Any;
 use crate::command::{CommandId, CM_DROPDOWN_CLOSED, CM_DROPDOWN_NAVIGATE};
 use crate::menu_bar::MenuItem;
 use crate::theme;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId};
 
 // ============================================================================
 // MenuBox
@@ -424,6 +424,14 @@ impl View for MenuBox {
 
     fn can_focus(&self) -> bool {
         true
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

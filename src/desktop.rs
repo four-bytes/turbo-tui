@@ -13,7 +13,7 @@ use crate::canvas::Canvas;
 use crate::container::Container;
 use crate::core::{Position, Rect};
 use crate::theme;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId};
 use crate::window::Window;
 use crossterm::event::{MouseButton, MouseEventKind};
 use std::any::Any;
@@ -459,6 +459,14 @@ impl View for Desktop {
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

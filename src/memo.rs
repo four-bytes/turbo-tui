@@ -17,7 +17,7 @@
 use crate::canvas::Canvas;
 use crate::core::{Position, Rect};
 use crate::theme;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
 use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
 use std::any::Any;
 
@@ -65,12 +65,24 @@ impl Memo {
     /// * `bounds` — Position and size of the edit area.
     #[must_use]
     pub fn new(bounds: Rect) -> Self {
+        let mut base = ViewBase::with_options(bounds, OF_SELECTABLE);
+        base.set_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y);
         Self {
-            base: ViewBase::with_options(bounds, OF_SELECTABLE),
+            base,
             text: vec![String::new()],
             cursor: (0, 0),
             scroll: (0, 0),
         }
+    }
+
+    /// Set the grow mode used when the owning container is resized.
+    ///
+    /// Defaults to [`GrowMode::GROW_HI_X`]`|`[`GrowMode::GROW_HI_Y`] so the
+    /// memo fills its window interior.
+    #[must_use]
+    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+        self.base.set_grow_mode(mode);
+        self
     }
 
     /// Set the initial text content, splitting on newlines.
@@ -568,6 +580,14 @@ impl View for Memo {
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

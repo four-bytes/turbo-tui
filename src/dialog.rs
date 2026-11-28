@@ -29,7 +29,7 @@ use crate::canvas::Canvas;
 use crate::command::{CommandId, CM_CANCEL, CM_OK, INTERNAL_COMMAND_BASE};
 use crate::container::Container;
 use crate::core::Rect;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId, SF_MODAL, SF_VISIBLE};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId, SF_MODAL, SF_VISIBLE};
 use crate::window::Window;
 use crossterm::event::KeyCode;
 use std::any::Any;
@@ -216,6 +216,14 @@ impl View for Dialog {
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

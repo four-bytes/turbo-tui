@@ -18,7 +18,7 @@
 use crate::canvas::Canvas;
 use crate::core::{Rect, Style};
 use crate::theme;
-use crate::view::{Event, View, ViewBase, ViewId};
+use crate::view::{Event, GrowMode, View, ViewBase, ViewId};
 use std::any::Any;
 
 /// Non-interactive text label.
@@ -84,6 +84,15 @@ impl StaticText {
     #[must_use]
     pub fn with_style(mut self, style: Style) -> Self {
         self.style = Some(style);
+        self
+    }
+
+    /// Set the grow mode used when the owning container is resized.
+    ///
+    /// Labels default to [`GrowMode::NONE`] and keep their size.
+    #[must_use]
+    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+        self.base.set_grow_mode(mode);
         self
     }
 
@@ -160,6 +169,14 @@ impl View for StaticText {
 
     fn set_state(&mut self, state: u16) {
         self.base.set_state(state);
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

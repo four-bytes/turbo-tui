@@ -234,6 +234,80 @@ pub enum OwnerType {
 }
 
 // ============================================================================
+// GrowMode — Turbo Vision style resize flags
+// ============================================================================
+
+/// Turbo Vision style growth flags controlling how a view reacts when its
+/// parent container is resized.
+///
+/// Each bit anchors the view to a container edge or lets it stretch with the
+/// container. The default [`GrowMode::NONE`] keeps the size and only follows a
+/// pure move (origin shift).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GrowMode(u16);
+
+impl GrowMode {
+    /// Do not grow in any direction (default).
+    pub const NONE: Self = Self(0x0000);
+    /// Grow from the low x edge (left edge moves with the container's width
+    /// delta while the right edge stays anchored).
+    pub const GROW_LO_X: Self = Self(0x0001);
+    /// Grow from the low y edge (top edge moves with the container's height
+    /// delta while the bottom edge stays anchored).
+    pub const GROW_LO_Y: Self = Self(0x0002);
+    /// Grow at the high x edge (width follows the container's width delta).
+    pub const GROW_HI_X: Self = Self(0x0004);
+    /// Grow at the high y edge (height follows the container's height delta).
+    pub const GROW_HI_Y: Self = Self(0x0008);
+    /// Both growth flags on each axis: every edge follows the container's
+    /// size delta, so the view keeps its size and translates with the
+    /// container resize (Turbo Vision `gfGrowAll`). Content views that should
+    /// fill the container use [`GROW_HI_X`](Self::GROW_HI_X)`|`[`GROW_HI_Y`](Self::GROW_HI_Y).
+    pub const GROW_ALL: Self = Self(0x000F);
+    /// Position and size are mapped proportionally from the old container
+    /// rectangle to the new one instead of using per-edge flags.
+    pub const GROW_REL: Self = Self(0x0010);
+
+    /// Return the raw bitfield value.
+    #[must_use]
+    pub const fn bits(self) -> u16 {
+        self.0
+    }
+
+    /// Return `true` if every bit set in `other` is also set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    /// Return `true` if no growth flag is set (neither per-edge nor relative).
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for GrowMode {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl std::ops::BitOrAssign for GrowMode {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl From<u16> for GrowMode {
+    fn from(bits: u16) -> Self {
+        Self(bits)
+    }
+}
+
+// ============================================================================
 // View Trait
 // ============================================================================
 
@@ -282,6 +356,20 @@ pub trait View {
 
     /// Set the bounding rectangle.
     fn set_bounds(&mut self, bounds: Rect);
+
+    /// Get the growth mode used when the parent container is resized.
+    ///
+    /// Default returns [`GrowMode::NONE`]: the view keeps its size and only
+    /// follows a pure move of the container.
+    fn grow_mode(&self) -> GrowMode {
+        GrowMode::NONE
+    }
+
+    /// Set the growth mode used when the parent container is resized.
+    ///
+    /// Default implementation does nothing. Views embedding a [`ViewBase`]
+    /// should delegate to the base.
+    fn set_grow_mode(&mut self, _mode: GrowMode) {}
 
     // --- Drawing ---
 
@@ -506,6 +594,8 @@ pub struct ViewBase {
     state: u16,
     /// Option flags (OF_*).
     options: u16,
+    /// Growth flags applied when the parent container is resized.
+    grow_mode: GrowMode,
     /// Owner type for palette selection.
     owner_type: OwnerType,
     /// End state for modal dialogs.
@@ -529,6 +619,7 @@ impl ViewBase {
             bounds,
             state: SF_VISIBLE,
             options: 0,
+            grow_mode: GrowMode::NONE,
             owner_type: OwnerType::None,
             end_state: 0,
             dirty: true,
@@ -544,6 +635,7 @@ impl ViewBase {
             bounds,
             state: SF_VISIBLE,
             options,
+            grow_mode: GrowMode::NONE,
             owner_type: OwnerType::None,
             end_state: 0,
             dirty: true,
@@ -648,6 +740,30 @@ impl ViewBase {
     pub fn set_options(&mut self, options: u16) {
         self.options = options;
     }
+
+    /// Get the growth mode.
+    #[must_use]
+    pub fn grow_mode(&self) -> GrowMode {
+        self.grow_mode
+    }
+
+    /// Set the growth mode.
+    ///
+    /// Marks the view dirty only when the mode actually changes.
+    pub fn set_grow_mode(&mut self, mode: GrowMode) {
+        if self.grow_mode != mode {
+            self.grow_mode = mode;
+            self.dirty = true;
+            self.dirty_rect = Some(self.bounds);
+        }
+    }
+
+    /// Builder Lite: set the growth mode and return `self`.
+    #[must_use]
+    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+        self.set_grow_mode(mode);
+        self
+    }
 }
 impl View for ViewBase {
     fn id(&self) -> ViewId {
@@ -710,6 +826,14 @@ impl View for ViewBase {
 
     fn options(&self) -> u16 {
         self.options
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        ViewBase::grow_mode(self)
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        ViewBase::set_grow_mode(self, mode);
     }
 
     fn owner_type(&self) -> OwnerType {

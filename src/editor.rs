@@ -26,7 +26,7 @@ use std::any::Any;
 use crate::memo::Memo;
 use crate::syntax::{PlainTextHighlighter, SyntaxHighlighter};
 use crate::theme;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
 use crossterm::event::{KeyCode, KeyModifiers};
 
 /// Text editor combining `Memo` with file I/O and syntax highlighting.
@@ -65,12 +65,24 @@ impl Editor {
     /// * `bounds` — Position and size of the edit area.
     #[must_use]
     pub fn new(bounds: Rect) -> Self {
+        let mut base = ViewBase::with_options(bounds, OF_SELECTABLE);
+        base.set_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y);
         Self {
-            base: ViewBase::with_options(bounds, OF_SELECTABLE),
+            base,
             memo: Memo::new(bounds),
             path: None,
             highlighter: Box::new(PlainTextHighlighter),
         }
+    }
+
+    /// Set the grow mode used when the owning container is resized.
+    ///
+    /// Defaults to [`GrowMode::GROW_HI_X`]`|`[`GrowMode::GROW_HI_Y`] so the
+    /// editor fills its window interior.
+    #[must_use]
+    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+        self.base.set_grow_mode(mode);
+        self
     }
 
     /// Load a file into the editor.
@@ -415,6 +427,14 @@ impl View for Editor {
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

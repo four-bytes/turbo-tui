@@ -252,6 +252,10 @@ pub struct Theme {
     pub memo_normal: Style,
     /// `Memo`: focused text style.
     pub memo_focused: Style,
+    /// `Memo`/`Editor`: selected text style. Patched over the text pen, so the
+    /// foreground and modifiers (syntax colours, bold) survive; only the
+    /// background is replaced.
+    pub memo_selection: Style,
 
     // ── Resize Grip Character ──────────────────────────────────────────
     /// Resize grip character (default: '◢').
@@ -481,6 +485,9 @@ impl Theme {
                 .fg(Color::White)
                 .bg(Color::Blue)
                 .add_modifier(Modifier::BOLD),
+            // Selection is a patch: background only, so syntax foreground
+            // colours and bold survive underneath.
+            memo_selection: Style::default().bg(Color::Cyan),
             // ── Resize grip ─────────────────────────────────────────────
             resize_grip_char: '◢',
         }
@@ -793,6 +800,7 @@ mod tests {
             ("list_box_selected", t.list_box_selected),
             ("memo_normal", t.memo_normal),
             ("memo_focused", t.memo_focused),
+            ("memo_selection", t.memo_selection),
             ("scrollbar_track", t.scrollbar_track),
             ("scrollbar_track_hover", t.scrollbar_track_hover),
             ("scrollbar_thumb", t.scrollbar_thumb),

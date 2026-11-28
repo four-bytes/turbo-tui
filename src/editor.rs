@@ -28,6 +28,7 @@ use crate::syntax::{PlainTextHighlighter, SyntaxHighlighter};
 use crate::theme;
 use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
 use crossterm::event::{KeyCode, KeyModifiers};
+use unicode_width::UnicodeWidthStr;
 
 /// Text editor combining `Memo` with file I/O and syntax highlighting.
 ///
@@ -268,14 +269,9 @@ impl Editor {
                 continue;
             }
 
-            if let Some(line) = self.memo.lines().get(line_idx) {
-                // Get visible portion
-                let visible_part = if scroll.1 < line.len() {
-                    &line[scroll.1..]
-                } else {
-                    ""
-                };
-
+            if line_idx < self.memo.line_count() {
+                // Get the visible portion, clamped to a grapheme boundary.
+                let visible_part = self.memo.visible_text(line_idx);
                 if visible_part.is_empty() {
                     // Already covered by the interior fill above.
                     continue;
@@ -290,11 +286,66 @@ impl Editor {
                     // but keeps bg from base_style (since syntax tokens don't set bg).
                     let merged_style = base_style.patch(*style);
                     canvas.draw_text(x, row, token, merged_style, clip);
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        x = x.saturating_add(token.len() as u16);
-                    }
+                    x = x.saturating_add(
+                        u16::try_from(UnicodeWidthStr::width(*token)).unwrap_or(u16::MAX),
+                    );
                 }
+            }
+        }
+
+        // Selection is patched over the highlighted cells: only the background
+        // changes, so syntax foreground colours and bold survive underneath.
+        let selection_style = theme::with_current(|t| t.memo_selection);
+        for (line, start, end) in self.memo.selection_ranges() {
+            if line < scroll.0 || line >= scroll.0 + visible_lines {
+                continue;
+            }
+            let row = bounds.y + u16::try_from(line - scroll.0).unwrap_or(0);
+            if row < clip.y || row >= clip.y + clip.height {
+                continue;
+            }
+            let scroll_col = self.memo.display_column(line, scroll.1);
+            let start_col = self
+                .memo
+                .display_column(line, start)
+                .saturating_sub(scroll_col);
+            let end_col = self
+                .memo
+                .display_column(line, end)
+                .saturating_sub(scroll_col);
+            if end_col <= start_col {
+                continue;
+            }
+            let x = bounds
+                .x
+                .saturating_add(u16::try_from(start_col).unwrap_or(0));
+            let width = u16::try_from(end_col - start_col).unwrap_or(u16::MAX);
+            let rect = Rect::new(x, row, width, 1).intersection(draw_area);
+            if !rect.is_empty() {
+                canvas.set_style(rect, selection_style);
+            }
+        }
+
+        // Highlight one cell just past the text for each selected line break.
+        for line in self.memo.selection_line_breaks() {
+            if line < scroll.0 || line >= scroll.0 + visible_lines {
+                continue;
+            }
+            let row = bounds.y + u16::try_from(line - scroll.0).unwrap_or(0);
+            if row < clip.y || row >= clip.y + clip.height {
+                continue;
+            }
+            let line_len = self.memo.lines().get(line).map_or(0, String::len);
+            let scroll_col = self.memo.display_column(line, scroll.1);
+            let end_total = self.memo.display_column(line, line_len);
+            if end_total < scroll_col {
+                continue;
+            }
+            let end_col = end_total - scroll_col;
+            let x = bounds.x.saturating_add(u16::try_from(end_col).unwrap_or(0));
+            let rect = Rect::new(x, row, 1, 1).intersection(draw_area);
+            if !rect.is_empty() {
+                canvas.set_style(rect, selection_style);
             }
         }
     }
@@ -601,5 +652,50 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_set_style_patches_selection_over_syntax_colors() {
+        // The selection pen is a patch: the keyword keeps its syntax
+        // foreground and the memo's bold, while only the background changes.
+        let bounds = Rect::new(0, 0, 20, 3);
+        let mut editor = Editor::new(bounds);
+        editor.memo = Memo::new(bounds).with_text("fn main()");
+        editor.set_highlighter(Box::new(crate::syntax::RustHighlighter));
+        editor.set_state(editor.state() | SF_FOCUSED);
+        editor.memo_mut().select_word_at(0, 0);
+
+        let mut buf = Buffer::empty(bounds);
+        editor.draw(&mut crate::canvas::CellCanvas::new(&mut buf), bounds);
+
+        let selected = &buf[(0, 0)];
+        assert_eq!(selected.symbol(), "f");
+        assert_eq!(selected.fg, Color::Blue, "syntax keyword colour survived");
+        assert_eq!(selected.bg, Color::Cyan, "selection background applied");
+        assert!(
+            selected.modifier.contains(crate::core::Modifier::BOLD),
+            "memo focused bold survived the selection patch"
+        );
+
+        let outside = &buf[(3, 0)];
+        assert_eq!(
+            outside.bg,
+            Color::Blue,
+            "unselected cells keep the editor background"
+        );
+    }
+
+    #[test]
+    fn test_editor_draw_selection_newline_band() {
+        let bounds = Rect::new(0, 0, 10, 2);
+        let mut editor = Editor::new(bounds);
+        editor.memo = Memo::new(bounds).with_text("ab\ncd");
+        editor.set_state(editor.state() | SF_FOCUSED);
+        editor.memo_mut().select_all();
+
+        let mut buf = Buffer::empty(bounds);
+        editor.draw(&mut crate::canvas::CellCanvas::new(&mut buf), bounds);
+
+        assert_eq!(buf[(2, 0)].bg, Color::Cyan);
     }
 }

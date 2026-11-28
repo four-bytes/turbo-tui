@@ -568,10 +568,10 @@ impl<W: Write> Terminal<W> {
         trace.file.flush()
     }
 
-    /// Emits the cells that differ between the back and the front buffer.
+    /// Emits queued OSC 52 clipboard writes first, then the cells that differ
+    /// between the back and the front buffer.
     ///
-    /// When hyperlinks are enabled, linked cells are wrapped in OSC 8
-    /// sequences; otherwise the output is byte-identical to a plain redraw.
+    /// When hyperlinks are enabled, linked cells are wrapped in OSC 8 sequences.
     ///
     /// # Errors
     ///
@@ -583,6 +583,9 @@ impl<W: Write> Terminal<W> {
                 inner: &mut self.writer,
                 tap: &mut frame,
             };
+            for sequence in crate::clipboard::take_pending_osc52() {
+                writer.write_all(&sequence)?;
+            }
             emit_updates(
                 &mut writer,
                 &self.front,
@@ -775,6 +778,9 @@ impl TestTerminal {
         let cursor = render(&mut self.back);
         let updates = diff_updates(&self.front, &self.back);
         self.changed = updates.len();
+        for sequence in crate::clipboard::take_pending_osc52() {
+            self.output.extend_from_slice(&sequence);
+        }
         emit_updates(
             &mut self.output,
             &self.front,
@@ -953,6 +959,40 @@ mod tests {
             written.windows(4).any(|window| window == b"\x1b[2J"),
             "resize should queue a full clear"
         );
+    }
+
+    #[test]
+    fn test_terminal_drains_osc52_clipboard_writes() {
+        crate::clipboard::clear();
+        crate::clipboard::set_osc52_enabled(true);
+        crate::clipboard::copy("hi");
+
+        let mut terminal = Terminal::new(Vec::new(), 4, 1);
+        terminal.draw(|_buffer| None).expect("draw succeeds");
+
+        let output = String::from_utf8_lossy(terminal.writer());
+        assert!(
+            output.contains("\x1b]52;c;aGk=\x07"),
+            "queued OSC 52 write was not emitted: {output:?}"
+        );
+        crate::clipboard::clear();
+    }
+
+    #[test]
+    fn test_test_terminal_drains_osc52_clipboard_writes() {
+        crate::clipboard::clear();
+        crate::clipboard::set_osc52_enabled(true);
+        crate::clipboard::copy("hi");
+
+        let mut terminal = TestTerminal::new(4, 1);
+        terminal.draw(|_buffer| None);
+
+        let output = String::from_utf8_lossy(terminal.output());
+        assert!(
+            output.contains("\x1b]52;c;aGk=\x07"),
+            "queued OSC 52 write was not recorded: {output:?}"
+        );
+        crate::clipboard::clear();
     }
 
     #[test]

@@ -46,6 +46,9 @@ pub mod terminal;
 // OSC 8 hyperlink capability detection and URL sanitisation
 pub mod hyperlink;
 
+// Clipboard (internal text store + OSC 52 emission)
+pub mod clipboard;
+
 // Platform opener for external links (http/https only)
 pub mod opener;
 

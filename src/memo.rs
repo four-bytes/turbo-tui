@@ -15,11 +15,29 @@
 //! ```
 
 use crate::canvas::Canvas;
+use crate::clipboard;
 use crate::core::{Position, Rect};
 use crate::theme;
-use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
-use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
+use crate::view::{
+    Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_DRAGGING, SF_FOCUSED,
+};
+use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use std::any::Any;
+use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// Maximum interval between two clicks that still counts as a double/triple
+/// click.
+const MULTI_CLICK_INTERVAL: Duration = Duration::from_millis(500);
+
+/// Last click, used to distinguish single, double and triple clicks.
+#[derive(Debug, Clone, Copy)]
+struct ClickRecord {
+    at: Instant,
+    line: usize,
+    byte: usize,
+    count: u8,
+}
 
 /// Multi-line text editor widget.
 ///
@@ -50,6 +68,13 @@ pub struct Memo {
     text: Vec<String>,
     /// Cursor position as (line, column byte offset).
     cursor: (usize, usize),
+    /// Fixed end of the selection. The cursor is the active end. `None` means
+    /// there is no selection.
+    anchor: Option<(usize, usize)>,
+    /// Whether a mouse drag currently extends the selection.
+    selecting: bool,
+    /// Last click for double/triple click detection.
+    last_click: Option<ClickRecord>,
     /// Scroll offset as (vertical lines, horizontal columns).
     scroll: (usize, usize),
 }
@@ -71,6 +96,9 @@ impl Memo {
             base,
             text: vec![String::new()],
             cursor: (0, 0),
+            anchor: None,
+            selecting: false,
+            last_click: None,
             scroll: (0, 0),
         }
     }
@@ -99,6 +127,9 @@ impl Memo {
             }
         }
         self.cursor = (0, 0);
+        self.anchor = None;
+        self.selecting = false;
+        self.last_click = None;
         self.scroll = (0, 0);
         self.clamp_cursor();
         self
@@ -140,34 +171,326 @@ impl Memo {
         self.text.iter().map(String::len).max().unwrap_or(0)
     }
 
-    /// Get the previous character boundary before `pos` in a string.
-    fn prev_char_boundary(s: &str, pos: usize) -> usize {
-        if pos == 0 {
-            return 0;
+    // ── Grapheme- and width-aware position helpers ─────────────────────
+
+    /// Snaps a byte offset down to the start of its grapheme cluster.
+    fn floor_grapheme(s: &str, pos: usize) -> usize {
+        if pos >= s.len() {
+            return s.len();
         }
-        let mut p = pos.saturating_sub(1);
+        let mut p = pos;
         while p > 0 && !s.is_char_boundary(p) {
             p -= 1;
+        }
+        for (start, grapheme) in s.grapheme_indices(true) {
+            let end = start + grapheme.len();
+            if p >= start && p < end {
+                return start;
+            }
         }
         p
     }
 
-    /// Get the next character boundary after `pos` in a string.
-    fn next_char_boundary(s: &str, pos: usize) -> usize {
-        if pos >= s.len() {
-            return s.len();
+    /// Byte offset of the grapheme before `pos`.
+    fn prev_grapheme(s: &str, pos: usize) -> usize {
+        let pos = Self::floor_grapheme(s, pos);
+        s[..pos]
+            .grapheme_indices(true)
+            .next_back()
+            .map_or(0, |(start, _)| start)
+    }
+
+    /// Byte offset just after the grapheme at `pos`.
+    fn next_grapheme(s: &str, pos: usize) -> usize {
+        let pos = Self::floor_grapheme(s, pos);
+        s[pos..]
+            .graphemes(true)
+            .next()
+            .map_or(s.len(), |grapheme| pos + grapheme.len())
+    }
+
+    /// Display width of a string in terminal cells.
+    fn display_width(s: &str) -> usize {
+        s.graphemes(true)
+            .map(unicode_width::UnicodeWidthStr::width)
+            .sum()
+    }
+
+    /// Display column of a byte offset, counted in terminal cells.
+    #[must_use]
+    pub fn display_column(&self, line: usize, byte: usize) -> usize {
+        let Some(text) = self.text.get(line) else {
+            return 0;
+        };
+        let byte = Self::floor_grapheme(text, byte.min(text.len()));
+        Self::display_width(&text[..byte])
+    }
+
+    /// Byte offset of a display column. Columns inside a wide grapheme snap to
+    /// that grapheme's start.
+    #[must_use]
+    pub fn byte_at_display_column(&self, line: usize, column: usize) -> usize {
+        let Some(text) = self.text.get(line) else {
+            return 0;
+        };
+        let mut width = 0;
+        for (start, grapheme) in text.grapheme_indices(true) {
+            if width >= column {
+                return start;
+            }
+            width += unicode_width::UnicodeWidthStr::width(grapheme);
+            if width > column {
+                return start;
+            }
         }
-        let mut p = pos + 1;
-        while p < s.len() && !s.is_char_boundary(p) {
-            p += 1;
+        text.len()
+    }
+
+    /// The visible slice of a line at the current horizontal scroll offset.
+    #[must_use]
+    pub fn visible_text(&self, line: usize) -> &str {
+        let Some(text) = self.text.get(line) else {
+            return "";
+        };
+        let offset = Self::floor_grapheme(text, self.scroll.1.min(text.len()));
+        &text[offset..]
+    }
+
+    // ── Selection API ──────────────────────────────────────────────────
+
+    /// The selection as ordered `(start, end)` positions, or `None` when empty.
+    #[must_use]
+    pub fn selection(&self) -> Option<((usize, usize), (usize, usize))> {
+        let anchor = self.anchor?;
+        match anchor.cmp(&self.cursor) {
+            std::cmp::Ordering::Equal => None,
+            std::cmp::Ordering::Less => Some((anchor, self.cursor)),
+            std::cmp::Ordering::Greater => Some((self.cursor, anchor)),
         }
-        p
+    }
+    /// Whether a non-empty selection exists.
+    #[must_use]
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+
+    /// Per-line `(line, start_byte, end_byte)` ranges of the selection.
+    #[must_use]
+    pub fn selection_ranges(&self) -> Vec<(usize, usize, usize)> {
+        let Some((start, end)) = self.selection() else {
+            return Vec::new();
+        };
+        let mut ranges = Vec::new();
+        for line in start.0..=end.0 {
+            let line_len = self.text.get(line).map_or(0, String::len);
+            let from = if line == start.0 { start.1 } else { 0 };
+            let to = if line == end.0 { end.1 } else { line_len };
+            if to > from {
+                ranges.push((line, from, to));
+            }
+        }
+        ranges
+    }
+
+    /// Lines whose trailing line break is part of the selection.
+    #[must_use]
+    pub fn selection_line_breaks(&self) -> Vec<usize> {
+        let Some((start, end)) = self.selection() else {
+            return Vec::new();
+        };
+        (start.0..end.0).collect()
+    }
+
+    /// The selected text, with `\n` between lines, or `None` when empty.
+    #[must_use]
+    pub fn selection_text(&self) -> Option<String> {
+        let (start, end) = self.selection()?;
+        let start_line = self.text.get(start.0)?;
+        let end_line = self.text.get(end.0)?;
+        let from = Self::floor_grapheme(start_line, start.1.min(start_line.len()));
+        let to = Self::floor_grapheme(end_line, end.1.min(end_line.len()));
+        if start.0 == end.0 {
+            return Some(start_line[from..to].to_owned());
+        }
+        let mut out = String::new();
+        out.push_str(&start_line[from..]);
+        for line in start.0 + 1..end.0 {
+            out.push('\n');
+            if let Some(text) = self.text.get(line) {
+                out.push_str(text);
+            }
+        }
+        out.push('\n');
+        out.push_str(&end_line[..to]);
+        Some(out)
+    }
+
+    /// Selects the whole buffer.
+    pub fn select_all(&mut self) {
+        self.anchor = Some((0, 0));
+        let last = self.text.len().saturating_sub(1);
+        self.cursor = (last, self.text.get(last).map_or(0, String::len));
+        self.base.mark_dirty();
+    }
+
+    /// Selects the word (or single grapheme) under `(line, byte)`.
+    pub fn select_word_at(&mut self, line: usize, byte: usize) {
+        let Some(text) = self.text.get(line) else {
+            return;
+        };
+        let byte = Self::floor_grapheme(text, byte.min(text.len()));
+        let mut containing: Option<(usize, usize)> = None;
+        let mut last: Option<(usize, usize)> = None;
+        for (start, grapheme) in text.grapheme_indices(true) {
+            let end = start + grapheme.len();
+            last = Some((start, end));
+            if byte >= start && byte < end {
+                containing = Some((start, end));
+                break;
+            }
+        }
+        let Some((mut start, mut end)) = containing.or(last) else {
+            self.anchor = Some((line, 0));
+            self.cursor = (line, 0);
+            return;
+        };
+        let is_word = |slice: &str| {
+            slice
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        };
+        if is_word(&text[start..end]) {
+            while start > 0 {
+                let previous = Self::prev_grapheme(text, start);
+                if is_word(&text[previous..start]) {
+                    start = previous;
+                } else {
+                    break;
+                }
+            }
+            while end < text.len() {
+                let next = Self::next_grapheme(text, end);
+                if is_word(&text[end..next]) {
+                    end = next;
+                } else {
+                    break;
+                }
+            }
+        }
+        self.anchor = Some((line, start));
+        self.cursor = (line, end);
+    }
+
+    /// Selects a whole line.
+    pub fn select_line_at(&mut self, line: usize) {
+        let Some(text) = self.text.get(line) else {
+            return;
+        };
+        self.anchor = Some((line, 0));
+        self.cursor = (line, text.len());
+    }
+
+    /// Copies the selection into the internal/OSC 52 clipboard.
+    pub fn copy_selection(&mut self) -> bool {
+        let Some(text) = self.selection_text() else {
+            return false;
+        };
+        clipboard::copy(text);
+        true
+    }
+
+    /// Copies and deletes the selection.
+    pub fn cut_selection(&mut self) -> bool {
+        let Some(text) = self.selection_text() else {
+            return false;
+        };
+        clipboard::copy(text);
+        self.delete_selection()
+    }
+
+    /// Replaces the selection (or inserts at the caret) with the clipboard.
+    pub fn paste_clipboard(&mut self) -> bool {
+        let Some(text) = clipboard::paste() else {
+            return false;
+        };
+        self.delete_selection();
+        self.insert_text(&text);
+        self.scroll_to_cursor();
+        true
+    }
+
+    /// Deletes the selected range and leaves the caret at its start.
+    fn delete_selection(&mut self) -> bool {
+        let Some((start, end)) = self.selection() else {
+            return false;
+        };
+        let Some(start_line) = self.text.get(start.0) else {
+            return false;
+        };
+        let Some(end_line) = self.text.get(end.0) else {
+            return false;
+        };
+        let from = Self::floor_grapheme(start_line, start.1.min(start_line.len()));
+        let to = Self::floor_grapheme(end_line, end.1.min(end_line.len()));
+        if start.0 == end.0 {
+            self.text[start.0].replace_range(from..to, "");
+        } else {
+            let before = start_line[..from].to_owned();
+            let after = end_line[to..].to_owned();
+            self.text
+                .splice(start.0..=end.0, [format!("{before}{after}")]);
+        }
+        self.cursor = (start.0, from);
+        self.anchor = None;
+        self.base.mark_dirty();
+        true
+    }
+
+    /// Inserts text (which may contain newlines) at the caret.
+    fn insert_text(&mut self, text: &str) {
+        let (line, col) = self.cursor;
+        if line >= self.text.len() {
+            return;
+        }
+        let col = Self::floor_grapheme(&self.text[line], col.min(self.text[line].len()));
+        let before = self.text[line][..col].to_owned();
+        let after = self.text[line][col..].to_owned();
+        let mut segments: Vec<String> = text.split('\n').map(ToString::to_string).collect();
+        let last = segments.len().saturating_sub(1);
+        segments[0] = format!("{before}{}", segments[0]);
+        segments[last] = format!("{}{after}", segments[last]);
+        let caret_col = segments[last].len().saturating_sub(after.len());
+        self.text.splice(line..=line, segments);
+        let final_line = line + last;
+        let line_text = &self.text[final_line];
+        let snapped =
+            if Self::floor_grapheme(line_text, caret_col.min(line_text.len())) == caret_col {
+                caret_col
+            } else {
+                Self::next_grapheme(line_text, caret_col.min(line_text.len()))
+            };
+        self.cursor = (final_line, snapped);
+        self.anchor = None;
+        self.base.mark_dirty();
+    }
+
+    /// Starts a selection at the caret unless one is already anchored.
+    fn begin_extend(&mut self) {
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+    }
+
+    fn clear_selection(&mut self) {
+        self.anchor = None;
     }
 
     /// Insert a character at the cursor position.
     fn insert_char(&mut self, c: char) {
         let (line, col) = self.cursor;
         if line < self.text.len() {
+            let col = Self::floor_grapheme(&self.text[line], col.min(self.text[line].len()));
             if c == '\n' {
                 // Split line at cursor
                 let rest = self.text[line][col..].to_string();
@@ -178,16 +501,18 @@ impl Memo {
                 self.text[line].insert(col, c);
                 self.cursor.1 += c.len_utf8();
             }
+            self.anchor = None;
+            self.base.mark_dirty();
         }
     }
 
-    /// Delete the character before the cursor (Backspace).
+    /// Delete the grapheme before the cursor (Backspace).
     fn delete_before_cursor(&mut self) {
         let (line, col) = self.cursor;
         if col > 0 && line < self.text.len() {
             // Delete within the same line
-            let prev = Self::prev_char_boundary(&self.text[line], col);
-            self.text[line].remove(prev);
+            let prev = Self::prev_grapheme(&self.text[line], col);
+            self.text[line].replace_range(prev..col, "");
             self.cursor.1 = prev;
         } else if col == 0 && line > 0 {
             // Join with previous line
@@ -196,22 +521,28 @@ impl Memo {
             self.text[line - 1].push_str(&rest);
             self.cursor = (line - 1, prev_len);
         }
+        self.anchor = None;
+        self.base.mark_dirty();
     }
 
-    /// Delete the character at the cursor position (Delete).
+    /// Delete the grapheme at the cursor position (Delete).
     fn delete_at_cursor(&mut self) {
         let (line, col) = self.cursor;
         if line >= self.text.len() {
             return;
         }
+        let col = Self::floor_grapheme(&self.text[line], col.min(self.text[line].len()));
         if col < self.text[line].len() {
             // Delete within line
-            self.text[line].remove(col);
+            let next = Self::next_grapheme(&self.text[line], col);
+            self.text[line].replace_range(col..next, "");
         } else if line + 1 < self.text.len() {
             // Join with next line
             let rest = self.text.remove(line + 1);
             self.text[line].push_str(&rest);
         }
+        self.anchor = None;
+        self.base.mark_dirty();
     }
 
     /// Move cursor up one line.
@@ -233,7 +564,7 @@ impl Memo {
     /// Move cursor left one character.
     fn cursor_left(&mut self) {
         if self.cursor.1 > 0 {
-            let prev = Self::prev_char_boundary(&self.text[self.cursor.0], self.cursor.1);
+            let prev = Self::prev_grapheme(&self.text[self.cursor.0], self.cursor.1);
             self.cursor.1 = prev;
         } else if self.cursor.0 > 0 {
             // Move to end of previous line
@@ -246,7 +577,7 @@ impl Memo {
     fn cursor_right(&mut self) {
         let (line, col) = self.cursor;
         if line < self.text.len() && col < self.text[line].len() {
-            let next = Self::next_char_boundary(&self.text[line], col);
+            let next = Self::next_grapheme(&self.text[line], col);
             self.cursor.1 = next;
         } else if line + 1 < self.text.len() {
             // Move to start of next line
@@ -309,10 +640,8 @@ impl Memo {
     /// Clamp cursor column to the current line length.
     fn clamp_cursor_col(&mut self) {
         if self.cursor.0 < self.text.len() {
-            let line_len = self.text[self.cursor.0].len();
-            if self.cursor.1 > line_len {
-                self.cursor.1 = line_len;
-            }
+            let text = &self.text[self.cursor.0];
+            self.cursor.1 = Self::floor_grapheme(text, self.cursor.1.min(text.len()));
         } else {
             self.cursor.1 = 0;
         }
@@ -340,11 +669,15 @@ impl Memo {
             self.scroll.0 = line.saturating_sub(visible).saturating_add(1);
         }
 
-        // Horizontal scroll
-        if col < self.scroll.1 {
-            self.scroll.1 = col;
-        } else if col >= self.scroll.1 + cols {
-            self.scroll.1 = col.saturating_sub(cols).saturating_add(1);
+        // Horizontal scroll, measured in display cells so wide graphemes keep
+        // the caret and the viewport aligned. `scroll.1` stays a byte offset.
+        let cursor_col = self.display_column(line, col);
+        let viewport_start = self.display_column(line, self.scroll.1);
+        if cursor_col < viewport_start {
+            self.scroll.1 = self.byte_at_display_column(line, cursor_col);
+        } else if cursor_col >= viewport_start.saturating_add(cols) {
+            let target = cursor_col.saturating_sub(cols).saturating_add(1);
+            self.scroll.1 = self.byte_at_display_column(line, target);
         }
     }
 
@@ -376,64 +709,81 @@ impl View for Memo {
             return;
         }
 
-        let focused = self.state() & SF_FOCUSED != 0;
-        let style = theme::with_current(|t| {
-            if focused {
-                t.memo_focused
+        let (style, selection_style) = theme::with_current(|t| {
+            if self.state() & SF_FOCUSED != 0 {
+                (t.memo_focused, t.memo_selection)
             } else {
-                t.memo_normal
+                (t.memo_normal, t.memo_selection)
             }
         });
 
         let visible_lines = usize::from(bounds.height);
-        let visible_cols = usize::from(bounds.width);
 
-        // Fill background for all visible rows
+        // Own the whole visible area before drawing text (#73).
         canvas.fill(draw_area, ' ', style);
 
-        // Draw visible lines
+        // Draw the visible slice of each line. `visible_text` clamps the
+        // horizontal offset to a grapheme boundary, so a scrollbar offset can
+        // never slice a wide character in half.
         let max_visible = self.text.len().saturating_sub(self.scroll.0);
         for i in 0..visible_lines.min(max_visible) {
             let line_idx = self.scroll.0 + i;
             let row = bounds.y + u16::try_from(i).unwrap_or(0);
-
             if row < clip.y || row >= clip.y + clip.height {
                 continue;
             }
-
-            if let Some(line) = self.text.get(line_idx) {
-                // Get the visible portion of the line
-                let visible_text = if self.scroll.1 < line.len() {
-                    &line[self.scroll.1..]
-                } else {
-                    ""
-                };
-                canvas.draw_text(bounds.x, row, visible_text, style, clip);
-
-                // Fill remainder of line width with background
-                let text_width = visible_text.len().min(visible_cols);
-                if text_width < visible_cols {
-                    let fill_start = bounds.x + u16::try_from(text_width).unwrap_or(0);
-                    for col in fill_start..bounds.x + u16::try_from(visible_cols).unwrap_or(0) {
-                        if col >= clip.x && col < clip.x + clip.width {
-                            canvas.put_char(col, row, ' ', style, clip);
-                        }
-                    }
-                }
+            let visible = self.visible_text(line_idx);
+            if !visible.is_empty() {
+                canvas.draw_text(bounds.x, row, visible, style, clip);
             }
         }
 
-        // Fill remaining empty rows
-        let drawn = visible_lines.min(max_visible);
-        for i in drawn..visible_lines {
-            let row = bounds.y + u16::try_from(i).unwrap_or(0);
+        // Selection is a patch over the drawn cells: only the background is
+        // replaced, so syntax foreground colours and bold survive underneath.
+        for (line, start, end) in self.selection_ranges() {
+            if line < self.scroll.0 || line >= self.scroll.0 + visible_lines {
+                continue;
+            }
+            let row = bounds.y + u16::try_from(line - self.scroll.0).unwrap_or(0);
             if row < clip.y || row >= clip.y + clip.height {
                 continue;
             }
-            for col in bounds.x..bounds.x + u16::try_from(visible_cols).unwrap_or(0) {
-                if col >= clip.x && col < clip.x + clip.width {
-                    canvas.put_char(col, row, ' ', style, clip);
-                }
+            let scroll_col = self.display_column(line, self.scroll.1);
+            let start_col = self.display_column(line, start).saturating_sub(scroll_col);
+            let end_col = self.display_column(line, end).saturating_sub(scroll_col);
+            if end_col <= start_col {
+                continue;
+            }
+            let x = bounds
+                .x
+                .saturating_add(u16::try_from(start_col).unwrap_or(0));
+            let width = u16::try_from(end_col - start_col).unwrap_or(u16::MAX);
+            let rect = Rect::new(x, row, width, 1).intersection(draw_area);
+            if !rect.is_empty() {
+                canvas.set_style(rect, selection_style);
+            }
+        }
+
+        // Highlight one cell just past the text for each selected line break.
+        for line in self.selection_line_breaks() {
+            if line < self.scroll.0 || line >= self.scroll.0 + visible_lines {
+                continue;
+            }
+            let row = bounds.y + u16::try_from(line - self.scroll.0).unwrap_or(0);
+            if row < clip.y || row >= clip.y + clip.height {
+                continue;
+            }
+            let line_len = self.text.get(line).map_or(0, String::len);
+            let scroll_col = self.display_column(line, self.scroll.1);
+            let end_total = self.display_column(line, line_len);
+            if end_total < scroll_col {
+                continue;
+            }
+            let end_col = end_total - scroll_col;
+            let x = bounds.x.saturating_add(u16::try_from(end_col).unwrap_or(0));
+            let rect = Rect::new(x, row, 1, 1).intersection(draw_area);
+            if !rect.is_empty() {
+                canvas.set_style(rect, selection_style);
             }
         }
     }
@@ -442,87 +792,13 @@ impl View for Memo {
         if event.is_cleared() {
             return;
         }
-
-        match &event.kind {
-            EventKind::Key(key) => match key.code {
-                KeyCode::Char(c) => {
-                    self.insert_char(c);
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::Enter => {
-                    self.insert_char('\n');
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::Backspace => {
-                    self.delete_before_cursor();
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::Delete => {
-                    self.delete_at_cursor();
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::Up => {
-                    self.cursor_up();
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::Down => {
-                    self.cursor_down();
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::Left => {
-                    self.cursor_left();
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::Right => {
-                    self.cursor_right();
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::Home => {
-                    self.cursor_home();
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::End => {
-                    self.cursor_end();
-                    self.scroll_to_cursor();
-                    event.clear();
-                }
-                KeyCode::PageUp => {
-                    self.page_up();
-                    event.clear();
-                }
-                KeyCode::PageDown => {
-                    self.page_down();
-                    event.clear();
-                }
-                _ => {}
-            },
-            EventKind::Mouse(mouse) => {
-                if let MouseEventKind::Down(MouseButton::Left) = mouse.kind {
-                    if self.is_inside(mouse.column, mouse.row) {
-                        let bounds = self.base.bounds();
-                        let rel_row = (mouse.row - bounds.y) as usize;
-                        let rel_col = (mouse.column - bounds.x) as usize;
-                        let line = self.scroll.0 + rel_row;
-                        if line < self.text.len() {
-                            self.cursor.0 = line;
-                            let col = self.scroll.1 + rel_col;
-                            self.cursor.1 = col.min(self.text[line].len());
-                            self.clamp_cursor_col();
-                        }
-                        event.clear();
-                    }
-                }
-            }
-            _ => {}
+        let handled = match event.kind.clone() {
+            EventKind::Key(key) => self.handle_key(key),
+            EventKind::Mouse(mouse) => self.handle_mouse(mouse),
+            _ => false,
+        };
+        if handled {
+            event.clear();
         }
     }
 
@@ -536,7 +812,9 @@ impl View for Memo {
         }
         let bounds = self.base.bounds();
         let rel_line = self.cursor.0.saturating_sub(self.scroll.0);
-        let rel_col = self.cursor.1.saturating_sub(self.scroll.1);
+        let rel_col = self
+            .display_column(self.cursor.0, self.cursor.1)
+            .saturating_sub(self.display_column(self.cursor.0, self.scroll.1));
         #[allow(clippy::cast_possible_truncation)]
         let x = bounds.x.saturating_add(rel_col as u16);
         #[allow(clippy::cast_possible_truncation)]
@@ -600,6 +878,262 @@ impl View for Memo {
 
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
+    }
+}
+
+impl Memo {
+    /// Handles a key press. Returns whether the memo consumed it.
+    fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+        match key.code {
+            KeyCode::Char('a' | 'A') if ctrl => {
+                self.select_all();
+                self.scroll_to_cursor();
+            }
+            KeyCode::Char('c' | 'C') | KeyCode::Insert if ctrl => {
+                self.copy_selection();
+            }
+            KeyCode::Char('x' | 'X') if ctrl => {
+                self.cut_selection();
+                self.scroll_to_cursor();
+            }
+            KeyCode::Char('v' | 'V') if ctrl => {
+                self.paste_clipboard();
+            }
+            KeyCode::Insert if shift => {
+                self.paste_clipboard();
+            }
+            KeyCode::Delete if shift => {
+                self.cut_selection();
+                self.scroll_to_cursor();
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                self.delete_selection();
+                self.insert_char(c);
+                self.scroll_to_cursor();
+            }
+            KeyCode::Enter => {
+                self.delete_selection();
+                self.insert_char('\n');
+                self.scroll_to_cursor();
+            }
+            KeyCode::Backspace => {
+                if !self.delete_selection() {
+                    self.delete_before_cursor();
+                }
+                self.scroll_to_cursor();
+            }
+            KeyCode::Delete => {
+                if !self.delete_selection() {
+                    self.delete_at_cursor();
+                }
+                self.scroll_to_cursor();
+            }
+            KeyCode::Up => {
+                self.prepare_move(shift);
+                self.cursor_up();
+                self.scroll_to_cursor();
+            }
+            KeyCode::Down => {
+                self.prepare_move(shift);
+                self.cursor_down();
+                self.scroll_to_cursor();
+            }
+            KeyCode::Left => self.move_horizontal(shift, true),
+            KeyCode::Right => self.move_horizontal(shift, false),
+            KeyCode::Home => {
+                self.prepare_move(shift);
+                self.cursor_home();
+                self.scroll_to_cursor();
+            }
+            KeyCode::End => {
+                self.prepare_move(shift);
+                self.cursor_end();
+                self.scroll_to_cursor();
+            }
+            KeyCode::PageUp => {
+                self.prepare_move(shift);
+                self.page_up();
+            }
+            KeyCode::PageDown => {
+                self.prepare_move(shift);
+                self.page_down();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Moves the caret horizontally, collapsing an active selection first
+    /// unless the move extends it.
+    fn move_horizontal(&mut self, shift: bool, left: bool) {
+        if shift {
+            self.begin_extend();
+            if left {
+                self.cursor_left();
+            } else {
+                self.cursor_right();
+            }
+        } else if let Some((start, end)) = self.selection() {
+            self.cursor = if left { start } else { end };
+            self.anchor = None;
+            self.base.mark_dirty();
+        } else if left {
+            self.cursor_left();
+        } else {
+            self.cursor_right();
+        }
+        self.scroll_to_cursor();
+    }
+
+    /// Clears or keeps the anchor depending on whether the move extends.
+    fn prepare_move(&mut self, extend: bool) {
+        if extend {
+            self.begin_extend();
+        } else {
+            self.clear_selection();
+        }
+    }
+
+    /// Handles a mouse event. Returns whether the memo consumed it.
+    fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !self.is_inside(mouse.column, mouse.row) {
+                    return false;
+                }
+                self.handle_mouse_down(mouse);
+                true
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                if !(self.selecting || self.state() & SF_DRAGGING != 0) {
+                    return false;
+                }
+                self.handle_mouse_drag(mouse);
+                true
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                if !self.selecting {
+                    return false;
+                }
+                self.selecting = false;
+                let state = self.state() & !SF_DRAGGING;
+                self.base.set_state(state);
+                if !self.has_selection() {
+                    self.anchor = None;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_mouse_down(&mut self, mouse: MouseEvent) {
+        let Some((line, byte)) = self.position_from_mouse(mouse.column, mouse.row, false) else {
+            return;
+        };
+        let shift = mouse.modifiers.contains(KeyModifiers::SHIFT);
+        let now = Instant::now();
+        let count = match self.last_click {
+            Some(record)
+                if now.duration_since(record.at) <= MULTI_CLICK_INTERVAL
+                    && record.line == line
+                    && record.byte == byte =>
+            {
+                (record.count + 1).min(3)
+            }
+            _ => 1,
+        };
+        self.last_click = Some(ClickRecord {
+            at: now,
+            line,
+            byte,
+            count,
+        });
+
+        if shift {
+            self.begin_extend();
+            self.cursor = (line, byte);
+        } else {
+            match count {
+                2 => self.select_word_at(line, byte),
+                3 => self.select_line_at(line),
+                _ => {
+                    self.cursor = (line, byte);
+                    self.anchor = Some((line, byte));
+                }
+            }
+        }
+
+        self.selecting = true;
+        let state = self.state() | SF_DRAGGING;
+        self.base.set_state(state);
+        self.base.mark_dirty();
+    }
+
+    fn handle_mouse_drag(&mut self, mouse: MouseEvent) {
+        let Some((line, byte)) = self.position_from_mouse(mouse.column, mouse.row, true) else {
+            return;
+        };
+        if self.anchor.is_none() {
+            self.anchor = Some(self.cursor);
+        }
+        self.cursor = (line, byte);
+        self.scroll_to_cursor();
+        self.base.mark_dirty();
+    }
+
+    /// Maps a screen cell to a `(line, byte)` text position.
+    ///
+    /// `allow_outside` enables edge auto-scroll: a drag above or below the
+    /// widget scrolls one line per event and keeps the selection at the edge.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_possible_wrap
+    )]
+    fn position_from_mouse(
+        &mut self,
+        column: u16,
+        row: u16,
+        allow_outside: bool,
+    ) -> Option<(usize, usize)> {
+        let bounds = self.base.bounds();
+        if bounds.width == 0 || bounds.height == 0 {
+            return None;
+        }
+        let inside = column >= bounds.x
+            && column < bounds.x + bounds.width
+            && row >= bounds.y
+            && row < bounds.y + bounds.height;
+        if !inside && !allow_outside {
+            return None;
+        }
+
+        let visible = self.visible_lines();
+        let rel_row = i32::from(row) - i32::from(bounds.y);
+        let mut line = self.scroll.0 as i32 + rel_row;
+        if rel_row < 0 {
+            self.scroll.0 = self.scroll.0.saturating_sub(1);
+            line = self.scroll.0 as i32;
+        } else if rel_row >= visible as i32 {
+            let max_scroll = self.text.len().saturating_sub(visible);
+            if self.scroll.0 < max_scroll {
+                self.scroll.0 += 1;
+            }
+            line = self.scroll.0.saturating_add(visible.saturating_sub(1)) as i32;
+        }
+
+        let last_line = self.text.len().saturating_sub(1);
+        let line = line.clamp(0, last_line as i32) as usize;
+        let rel_col = i32::from(column) - i32::from(bounds.x);
+        let base_col = self.display_column(line, self.scroll.1);
+        let target = (base_col as i32 + rel_col).max(0) as usize;
+        let byte = self.byte_at_display_column(line, target);
+        Some((line, byte))
     }
 }
 
@@ -1042,5 +1576,501 @@ mod tests {
     fn test_memo_max_line_width() {
         let memo = Memo::new(Rect::new(0, 0, 30, 10)).with_text("a\nbb\nccc");
         assert_eq!(memo.max_line_width(), 3);
+    }
+
+    // ------------------------------------------------------------------
+    // Selection: pure logic
+    // ------------------------------------------------------------------
+
+    fn key_event(code: KeyCode, modifiers: KeyModifiers) -> Event {
+        Event::key(crossterm::event::KeyEvent::new(code, modifiers))
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    }
+
+    fn shift_mouse_event(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::SHIFT,
+        })
+    }
+
+    #[test]
+    fn test_memo_selection_normalizes_backwards_drag() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello World");
+        memo.anchor = Some((0, 6));
+        memo.cursor = (0, 1);
+
+        assert_eq!(memo.selection(), Some(((0, 1), (0, 6))));
+        assert_eq!(memo.selection_text().as_deref(), Some("ello "));
+    }
+
+    #[test]
+    fn test_memo_selection_text_multi_line() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("alpha\nbeta\ngamma");
+        memo.anchor = Some((0, 2));
+        memo.cursor = (2, 3);
+
+        assert_eq!(memo.selection_text().as_deref(), Some("pha\nbeta\ngam"));
+        assert_eq!(
+            memo.selection_ranges(),
+            vec![(0, 2, 5), (1, 0, 4), (2, 0, 3)]
+        );
+    }
+
+    #[test]
+    fn test_memo_select_word_only_word_chars() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("foo bar_baz qux");
+        memo.select_word_at(0, 5);
+
+        assert_eq!(memo.selection_text().as_deref(), Some("bar_baz"));
+    }
+
+    #[test]
+    fn test_memo_select_word_does_not_split_grapheme() {
+        let text = "a\u{1F44D}\u{1F3FD}b";
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text(text);
+        memo.select_word_at(0, 1);
+
+        assert_eq!(memo.selection_text().as_deref(), Some("\u{1F44D}\u{1F3FD}"));
+        assert_eq!(memo.selection(), Some(((0, 1), (0, 9))));
+    }
+
+    #[test]
+    fn test_memo_select_line() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("alpha\nbeta");
+        memo.select_line_at(1);
+
+        assert_eq!(memo.selection_text().as_deref(), Some("beta"));
+        assert_eq!(memo.selection(), Some(((1, 0), (1, 4))));
+    }
+
+    #[test]
+    fn test_memo_select_all() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("alpha\nbeta\ngamma");
+        memo.select_all();
+
+        assert_eq!(memo.selection_text().as_deref(), Some("alpha\nbeta\ngamma"));
+        assert_eq!(memo.cursor(), (2, 5));
+    }
+
+    #[test]
+    fn test_memo_typing_replaces_selection() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello World");
+        memo.anchor = Some((0, 0));
+        memo.cursor = (0, 5);
+
+        let mut event = key_event(KeyCode::Char('X'), KeyModifiers::empty());
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.text(), "X World");
+        assert_eq!(memo.cursor(), (0, 1));
+        assert!(!memo.has_selection());
+    }
+
+    #[test]
+    fn test_memo_backspace_deletes_selection() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello World");
+        memo.anchor = Some((0, 0));
+        memo.cursor = (0, 6);
+
+        let mut event = key_event(KeyCode::Backspace, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.text(), "World");
+    }
+
+    #[test]
+    fn test_memo_delete_multiline_selection() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("alpha\nbeta\ngamma");
+        memo.anchor = Some((0, 2));
+        memo.cursor = (2, 3);
+
+        let mut event = key_event(KeyCode::Delete, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.text(), "alma");
+        assert_eq!(memo.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn test_memo_shift_arrows_extend_then_plain_clears() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello");
+        memo.cursor = (0, 0);
+
+        let mut event = key_event(KeyCode::Right, KeyModifiers::SHIFT);
+        memo.handle_event(&mut event);
+        assert_eq!(memo.selection_text().as_deref(), Some("H"));
+
+        let mut event = key_event(KeyCode::Right, KeyModifiers::SHIFT);
+        memo.handle_event(&mut event);
+        assert_eq!(memo.selection_text().as_deref(), Some("He"));
+
+        let mut event = key_event(KeyCode::Right, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+        assert!(!memo.has_selection());
+        assert_eq!(memo.cursor(), (0, 2));
+
+        let mut event = key_event(KeyCode::Right, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+        assert_eq!(memo.cursor(), (0, 3));
+    }
+
+    #[test]
+    fn test_memo_shift_home_and_end() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello");
+        memo.cursor = (0, 5);
+
+        let mut event = key_event(KeyCode::Home, KeyModifiers::SHIFT);
+        memo.handle_event(&mut event);
+        assert_eq!(memo.selection_text().as_deref(), Some("Hello"));
+
+        let mut event = key_event(KeyCode::End, KeyModifiers::SHIFT);
+        memo.handle_event(&mut event);
+        assert!(!memo.has_selection());
+        assert_eq!(memo.cursor(), (0, 5));
+    }
+
+    #[test]
+    fn test_memo_shift_page_down_extends() {
+        let mut memo = Memo::new(Rect::new(0, 0, 20, 4)).with_text("l0\nl1\nl2\nl3\nl4\nl5");
+        memo.cursor = (0, 0);
+
+        let mut event = key_event(KeyCode::PageDown, KeyModifiers::SHIFT);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.cursor().0, 3);
+        assert!(memo.has_selection());
+        assert_eq!(memo.selection().unwrap().0, (0, 0));
+    }
+
+    #[test]
+    fn test_memo_ctrl_a_selects_all() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello");
+        memo.cursor = (0, 2);
+
+        let mut event = key_event(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.selection_text().as_deref(), Some("Hello"));
+    }
+
+    #[test]
+    fn test_memo_cursor_moves_by_grapheme() {
+        let text = "a\u{1F44D}\u{1F3FD}b";
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text(text);
+        memo.cursor = (0, text.len());
+
+        memo.cursor_left();
+        assert_eq!(memo.cursor(), (0, 9)); // before 'b'
+        memo.cursor_left();
+        assert_eq!(memo.cursor(), (0, 1)); // before the emoji grapheme
+        memo.cursor_right();
+        assert_eq!(memo.cursor(), (0, 9)); // skips the whole grapheme
+    }
+
+    // ------------------------------------------------------------------
+    // Clipboard
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_memo_copy_then_paste() {
+        clipboard::clear();
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello World");
+        memo.anchor = Some((0, 0));
+        memo.cursor = (0, 5);
+
+        let mut event = key_event(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        memo.handle_event(&mut event);
+        assert_eq!(clipboard::paste().as_deref(), Some("Hello"));
+
+        memo.anchor = None;
+        memo.cursor = (0, 11);
+        let mut event = key_event(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        memo.handle_event(&mut event);
+        assert_eq!(memo.text(), "Hello WorldHello");
+        clipboard::clear();
+    }
+
+    #[test]
+    fn test_memo_cut_removes_and_copies() {
+        clipboard::clear();
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello World");
+        memo.anchor = Some((0, 0));
+        memo.cursor = (0, 5);
+
+        let mut event = key_event(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.text(), " World");
+        assert_eq!(clipboard::paste().as_deref(), Some("Hello"));
+        clipboard::clear();
+    }
+
+    #[test]
+    fn test_memo_paste_multiline_splits_lines() {
+        clipboard::clear();
+        clipboard::copy("a\nb");
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("XY");
+        memo.cursor = (0, 1);
+
+        let mut event = key_event(KeyCode::Insert, KeyModifiers::SHIFT);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.text(), "Xa\nbY");
+        assert_eq!(memo.cursor(), (1, 1));
+        clipboard::clear();
+    }
+
+    #[test]
+    fn test_memo_turbo_keys_copy_cut_paste() {
+        clipboard::clear();
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello");
+        memo.anchor = Some((0, 0));
+        memo.cursor = (0, 2);
+
+        let mut event = key_event(KeyCode::Insert, KeyModifiers::CONTROL);
+        memo.handle_event(&mut event);
+        assert_eq!(clipboard::paste().as_deref(), Some("He"));
+
+        let mut event = key_event(KeyCode::Delete, KeyModifiers::SHIFT);
+        memo.handle_event(&mut event);
+        assert_eq!(memo.text(), "llo");
+
+        memo.cursor = (0, 3);
+        let mut event = key_event(KeyCode::Insert, KeyModifiers::SHIFT);
+        memo.handle_event(&mut event);
+        assert_eq!(memo.text(), "lloHe");
+        clipboard::clear();
+    }
+
+    // ------------------------------------------------------------------
+    // Mouse sequences
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_memo_mouse_drag_selects() {
+        let mut memo = Memo::new(Rect::new(0, 0, 20, 4)).with_text("abcdef\nghijkl\nmnopqr");
+
+        let mut down = mouse_event(MouseEventKind::Down(MouseButton::Left), 2, 0);
+        memo.handle_event(&mut down);
+        let mut drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 3, 1);
+        memo.handle_event(&mut drag);
+
+        assert_eq!(memo.selection_text().as_deref(), Some("cdef\nghi"));
+
+        let mut up = mouse_event(MouseEventKind::Up(MouseButton::Left), 3, 1);
+        memo.handle_event(&mut up);
+        assert!(memo.has_selection());
+    }
+
+    #[test]
+    fn test_memo_double_click_selects_word() {
+        let mut memo = Memo::new(Rect::new(0, 0, 20, 4)).with_text("foo bar baz");
+
+        for _ in 0..2 {
+            let mut down = mouse_event(MouseEventKind::Down(MouseButton::Left), 4, 0);
+            memo.handle_event(&mut down);
+        }
+
+        assert_eq!(memo.selection_text().as_deref(), Some("bar"));
+    }
+
+    #[test]
+    fn test_memo_triple_click_selects_line() {
+        let mut memo = Memo::new(Rect::new(0, 0, 20, 4)).with_text("foo bar\nbaz");
+
+        for _ in 0..3 {
+            let mut down = mouse_event(MouseEventKind::Down(MouseButton::Left), 1, 0);
+            memo.handle_event(&mut down);
+        }
+
+        assert_eq!(memo.selection_text().as_deref(), Some("foo bar"));
+    }
+
+    #[test]
+    fn test_memo_shift_click_extends() {
+        let mut memo = Memo::new(Rect::new(0, 0, 20, 4)).with_text("Hello World");
+
+        let mut down = mouse_event(MouseEventKind::Down(MouseButton::Left), 1, 0);
+        memo.handle_event(&mut down);
+        let mut shift = shift_mouse_event(MouseEventKind::Down(MouseButton::Left), 5, 0);
+        memo.handle_event(&mut shift);
+
+        assert_eq!(memo.selection_text().as_deref(), Some("ello"));
+    }
+
+    #[test]
+    fn test_memo_drag_above_top_auto_scrolls() {
+        let mut memo = Memo::new(Rect::new(0, 5, 10, 3)).with_text("l0\nl1\nl2\nl3\nl4");
+        memo.scroll.0 = 2;
+
+        let mut down = mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 5);
+        memo.handle_event(&mut down);
+        let mut drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 0, 4);
+        memo.handle_event(&mut drag);
+
+        assert_eq!(memo.scroll().0, 1);
+        assert_eq!(memo.cursor().0, 1);
+    }
+
+    #[test]
+    fn test_memo_drag_below_bottom_auto_scrolls() {
+        let mut memo = Memo::new(Rect::new(0, 5, 10, 3)).with_text("l0\nl1\nl2\nl3\nl4");
+        memo.scroll.0 = 1;
+
+        let mut down = mouse_event(MouseEventKind::Down(MouseButton::Left), 0, 5);
+        memo.handle_event(&mut down);
+        let mut drag = mouse_event(MouseEventKind::Drag(MouseButton::Left), 0, 8);
+        memo.handle_event(&mut drag);
+
+        assert_eq!(memo.scroll().0, 2);
+        assert_eq!(memo.cursor().0, 4);
+    }
+
+    // ------------------------------------------------------------------
+    // Rendering
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn test_memo_draw_selection_band_patches_background() {
+        let mut memo = Memo::new(Rect::new(0, 0, 20, 2)).with_text("Hello");
+        memo.set_state(memo.state() | SF_FOCUSED);
+        memo.anchor = Some((0, 1));
+        memo.cursor = (0, 4);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 2));
+        memo.draw(
+            &mut crate::canvas::CellCanvas::new(&mut buf),
+            Rect::new(0, 0, 20, 2),
+        );
+
+        assert_eq!(buf[(0, 0)].bg, crate::core::Color::Blue);
+        assert_eq!(buf[(1, 0)].bg, crate::core::Color::Cyan);
+        assert_eq!(buf[(3, 0)].bg, crate::core::Color::Cyan);
+        assert_eq!(buf[(4, 0)].bg, crate::core::Color::Blue);
+        assert!(buf[(1, 0)].modifier.contains(crate::core::Modifier::BOLD));
+    }
+
+    #[test]
+    fn test_memo_cursor_position_counts_display_cells() {
+        let text = "a\u{1F44D}\u{1F3FD}b";
+        let mut memo = Memo::new(Rect::new(0, 0, 20, 2)).with_text(text);
+        memo.set_state(memo.state() | SF_FOCUSED);
+        memo.cursor = (0, 9); // before 'b'
+
+        assert_eq!(memo.cursor_position(), Some(Position::new(3, 0)));
+    }
+
+    #[test]
+    fn test_memo_plain_arrows_collapse_selection() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("Hello");
+        memo.anchor = Some((0, 4));
+        memo.cursor = (0, 1);
+
+        let mut event = key_event(KeyCode::Left, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+        assert_eq!(memo.cursor(), (0, 1));
+        assert!(!memo.has_selection());
+
+        memo.anchor = Some((0, 1));
+        memo.cursor = (0, 4);
+        let mut event = key_event(KeyCode::Right, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+        assert_eq!(memo.cursor(), (0, 4));
+        assert!(!memo.has_selection());
+    }
+
+    #[test]
+    fn test_memo_selection_line_breaks() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("ab\ncd");
+        memo.anchor = Some((0, 2));
+        memo.cursor = (1, 0);
+        assert_eq!(memo.selection_line_breaks(), vec![0]);
+
+        memo.anchor = Some((0, 0));
+        memo.cursor = (0, 2);
+        assert!(memo.selection_line_breaks().is_empty());
+    }
+
+    #[test]
+    fn test_memo_draw_selection_newline_band() {
+        let mut memo = Memo::new(Rect::new(0, 0, 10, 2)).with_text("ab\ncd");
+        memo.set_state(memo.state() | SF_FOCUSED);
+        memo.anchor = Some((0, 2));
+        memo.cursor = (1, 0);
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 10, 2));
+        memo.draw(
+            &mut crate::canvas::CellCanvas::new(&mut buf),
+            Rect::new(0, 0, 10, 2),
+        );
+
+        assert_eq!(buf[(2, 0)].bg, crate::core::Color::Cyan);
+        assert_eq!(buf[(0, 0)].bg, crate::core::Color::Blue);
+    }
+
+    #[test]
+    fn test_memo_select_word_includes_combining_marks() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("cafe\u{301} x");
+        memo.select_word_at(0, 0);
+        assert_eq!(memo.selection_text().as_deref(), Some("cafe\u{301}"));
+    }
+
+    #[test]
+    fn test_memo_paste_snaps_caret_to_grapheme_boundary() {
+        clipboard::clear();
+        clipboard::copy("\u{1F469}\u{200D}");
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("\u{1F469}");
+        memo.cursor = (0, 0);
+
+        memo.paste_clipboard();
+        assert_eq!(memo.text(), "\u{1F469}\u{200D}\u{1F469}");
+        assert_eq!(memo.cursor(), (0, 11));
+
+        let mut event = key_event(KeyCode::Backspace, KeyModifiers::empty());
+        memo.handle_event(&mut event);
+        assert_eq!(memo.text(), "");
+
+        clipboard::clear();
+    }
+
+    #[test]
+    fn test_memo_ctrl_a_scrolls_to_cursor() {
+        let mut memo = Memo::new(Rect::new(0, 0, 10, 3)).with_text("l0\nl1\nl2\nl3\nl4\nl5");
+        memo.cursor = (0, 0);
+        memo.scroll = (0, 0);
+
+        let mut event = key_event(KeyCode::Char('a'), KeyModifiers::CONTROL);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.cursor(), (5, 2));
+        assert!(memo.scroll().0 > 0);
+        assert!(memo.scroll().0 + 3 > 5);
+    }
+
+    #[test]
+    fn test_memo_cut_scrolls_caret_into_view() {
+        clipboard::clear();
+        let mut memo = Memo::new(Rect::new(0, 0, 10, 3)).with_text("l0\nl1\nl2\nl3\nl4\nl5");
+        memo.anchor = Some((5, 0));
+        memo.cursor = (5, 2);
+        memo.scroll = (0, 0);
+
+        let mut event = key_event(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.cursor(), (5, 0));
+        assert!(memo.scroll().0 > 0);
+        clipboard::clear();
     }
 }

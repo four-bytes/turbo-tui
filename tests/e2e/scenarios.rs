@@ -1131,3 +1131,66 @@ fn scenario_9_listbox_scrollbar_hover_changes_attributes() {
 
     println!("scenario 9: track=({sb_col},{track_row}) before={before:?} after={after:?}");
 }
+
+// ---------------------------------------------------------------------------
+// 10 — Editor drag-select, copy and paste (#72)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_10_editor_drag_select_copy_paste() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+
+    // Raise the editor by clicking its exposed left border, then click the
+    // now-visible full title to focus it. The initial z-order puts Links over
+    // the editor title.
+    harness.click(1, 15);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(
+        harness.click_window_title("Editor — demo.rs"),
+        "Editor window title not found"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+
+    // Drag-select the words "interactive demo" on the first source line.
+    let grid = harness.capture();
+    let Some((word_x, word_y)) = grid.find_text("interactive demo") else {
+        panic!("scenario 10: editor text 'interactive demo' is not on screen");
+    };
+    let word_end = word_x + 16; // one cell past the last character
+    harness.drag((word_x, word_y), (word_end, word_y), 4);
+    std::thread::sleep(Duration::from_millis(200));
+
+    // The selection band must be visible over the syntax-highlighted text.
+    let selected = harness.capture();
+    let selected_cells = (word_x..word_end)
+        .filter(|x| {
+            selected
+                .cell(*x, word_y)
+                .is_some_and(|cell| cell.bg == Color::Ansi(6))
+        })
+        .count();
+    assert!(
+        selected_cells >= 10,
+        "scenario 10: selection background missing; only {selected_cells} of 16 cells are highlighted"
+    );
+
+    // Copy the selection.
+    harness.send_key("C-c");
+
+    // Click one cell past "Application event loop" and paste.
+    let grid = harness.capture();
+    let Some((line_x, line_y)) = grid.find_text("Application event loop") else {
+        panic!("scenario 10: editor text 'Application event loop' is not on screen");
+    };
+    harness.click(line_x + 22, line_y);
+    std::thread::sleep(Duration::from_millis(100));
+    harness.send_key("C-v");
+
+    assert!(
+        harness.wait_for_text("loopinteractive demo", REACTION_TIMEOUT),
+        "scenario 10: pasted selection did not appear in the editor"
+    );
+}

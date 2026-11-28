@@ -15,7 +15,7 @@ use crate::canvas::Canvas;
 use crate::core::{Position, Rect};
 #[allow(unused_imports)]
 use crate::view::{
-    Event, EventKind, OwnerType, View, ViewBase, ViewId, OF_POST_PROCESS, OF_PRE_PROCESS,
+    Event, EventKind, GrowMode, OwnerType, View, ViewBase, ViewId, OF_POST_PROCESS, OF_PRE_PROCESS,
     OF_SELECTABLE, SF_DRAGGING, SF_RESIZING, SF_VISIBLE,
 };
 use std::any::Any;
@@ -50,8 +50,11 @@ impl Container {
     /// The container starts with no children and no focus.
     #[must_use]
     pub fn new(bounds: Rect) -> Self {
+        let mut base = ViewBase::new(bounds);
+        // A nested container stretches with its parent by default.
+        base.set_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y);
         Self {
-            base: ViewBase::new(bounds),
+            base,
             children: Vec::new(),
             focused: None,
         }
@@ -74,7 +77,16 @@ impl Container {
 
         // Auto-focus the first focusable child
         if self.focused.is_none() && can_focus {
-            self.focused = Some(self.children.len() - 1);
+            let index = self.children.len() - 1;
+            self.focused = Some(index);
+            // A focusable child added to an already-focused container must
+            // also carry the focus bit, otherwise it would render inactive
+            // even though it is the container's focused child.
+            if self.base.state() & crate::view::SF_FOCUSED != 0 {
+                let st = self.children[index].state();
+                self.children[index].set_state(st | crate::view::SF_FOCUSED);
+                self.children[index].on_focus();
+            }
         }
 
         self.base.mark_dirty();
@@ -311,6 +323,87 @@ impl Container {
 }
 
 // ============================================================================
+// Layout helpers — grow mode application on resize
+// ============================================================================
+
+/// Clamp a signed layout value to a valid, non-negative `u16` coordinate.
+#[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn clamp_u16(value: i32) -> u16 {
+    value.clamp(0, i32::from(u16::MAX)) as u16
+}
+
+/// Apply per-edge grow flags to a child rectangle.
+///
+/// A child is always translated by the container origin delta `(dx, dy)`.
+/// `dw`/`dh` are the container size deltas. The low-edge and high-edge flags of
+/// an axis are applied independently: a low flag moves the origin and shrinks
+/// the size, a high flag grows the size. A child with both flags per axis (e.g.
+/// [`GrowMode::GROW_ALL`]) therefore keeps its size and translates with the
+/// resize (Turbo Vision `gfGrowAll`); content views that should fill use
+/// [`GrowMode::GROW_HI_X`]`|`[`GrowMode::GROW_HI_Y`].
+fn grow_child_bounds(child: Rect, mode: GrowMode, dx: i32, dy: i32, dw: i32, dh: i32) -> Rect {
+    let mut x = i32::from(child.x) + dx;
+    let mut y = i32::from(child.y) + dy;
+    let mut w = i32::from(child.width);
+    let mut h = i32::from(child.height);
+
+    if mode.contains(GrowMode::GROW_LO_X) {
+        x += dw;
+        w -= dw;
+    }
+    if mode.contains(GrowMode::GROW_HI_X) {
+        w += dw;
+    }
+
+    if mode.contains(GrowMode::GROW_LO_Y) {
+        y += dh;
+        h -= dh;
+    }
+    if mode.contains(GrowMode::GROW_HI_Y) {
+        h += dh;
+    }
+
+    Rect::new(clamp_u16(x), clamp_u16(y), clamp_u16(w), clamp_u16(h))
+}
+
+/// Clamp an `i64` rectangle coordinate into the `u16` range before narrowing.
+///
+/// The proportional math in [`relative_child_bounds`] multiplies two u16-sized
+/// values, so the quotient can exceed `i32::MAX` even though the result is a
+/// valid rectangle coordinate. Clamping in `i64` first prevents a wrapping cast
+/// from collapsing the rectangle.
+fn clamp_u16_from_i64(value: i64) -> u16 {
+    u16::try_from(value.max(0)).unwrap_or(u16::MAX)
+}
+
+/// Map a child rectangle proportionally from the old to the new container rect.
+///
+/// Returns `None` when the old container has no extent, in which case the
+/// caller falls back to the per-edge grow path.
+fn relative_child_bounds(child: Rect, old: Rect, new: Rect) -> Option<Rect> {
+    if old.width == 0 || old.height == 0 {
+        return None;
+    }
+
+    let old_w = i64::from(old.width);
+    let old_h = i64::from(old.height);
+    let new_w = i64::from(new.width);
+    let new_h = i64::from(new.height);
+
+    let rel_x = i64::from(child.x) - i64::from(old.x);
+    let rel_y = i64::from(child.y) - i64::from(old.y);
+
+    // The multiplications run in `i64`; the quotient is clamped before it is
+    // narrowed, because it may exceed `i32::MAX` for large u16 rectangles.
+    Some(Rect::new(
+        clamp_u16_from_i64(i64::from(new.x) + rel_x * new_w / old_w),
+        clamp_u16_from_i64(i64::from(new.y) + rel_y * new_h / old_h),
+        clamp_u16_from_i64(i64::from(child.width) * new_w / old_w),
+        clamp_u16_from_i64(i64::from(child.height) * new_h / old_h),
+    ))
+}
+
+// ============================================================================
 // View trait implementation
 // ============================================================================
 
@@ -323,24 +416,38 @@ impl View for Container {
         self.base.bounds()
     }
 
-    /// Set the bounds of this container.
+    /// Set the bounds of this container and reflow all children.
     ///
-    /// If the position changed (dx or dy ≠ 0), the delta is propagated to
-    /// **all** children so that they maintain their relative layout.
+    /// Every child is translated by the origin delta. Size changes are applied
+    /// according to each child's [`GrowMode`]: per-edge flags stretch or anchor
+    /// the view, [`GrowMode::GROW_REL`] maps it proportionally to the new
+    /// container rectangle. A child is only updated when its rectangle actually
+    /// changes.
     fn set_bounds(&mut self, bounds: Rect) {
         let old = self.base.bounds();
         self.base.set_bounds(bounds);
 
         let dx = i32::from(bounds.x) - i32::from(old.x);
         let dy = i32::from(bounds.y) - i32::from(old.y);
-        if dx != 0 || dy != 0 {
-            for child in &mut self.children {
-                let cb = child.bounds();
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let nx = (i32::from(cb.x) + dx).max(0) as u16;
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let ny = (i32::from(cb.y) + dy).max(0) as u16;
-                child.set_bounds(Rect::new(nx, ny, cb.width, cb.height));
+        let dw = i32::from(bounds.width) - i32::from(old.width);
+        let dh = i32::from(bounds.height) - i32::from(old.height);
+
+        if dx == 0 && dy == 0 && dw == 0 && dh == 0 {
+            return;
+        }
+
+        for child in &mut self.children {
+            let cb = child.bounds();
+            let mode = child.grow_mode();
+            let new_rect = if mode.contains(GrowMode::GROW_REL) {
+                relative_child_bounds(cb, old, bounds)
+                    .unwrap_or_else(|| grow_child_bounds(cb, mode, dx, dy, dw, dh))
+            } else {
+                grow_child_bounds(cb, mode, dx, dy, dw, dh)
+            };
+
+            if new_rect != cb {
+                child.set_bounds(new_rect);
             }
         }
     }
@@ -364,10 +471,38 @@ impl View for Container {
 
     fn set_state(&mut self, state: u16) {
         self.base.set_state(state);
+        // Forward the focus bit to the currently focused child without
+        // changing which child is focused. Only a real transition toggles
+        // the child's bit and fires the lifecycle hook, so repeated
+        // `set_state` calls stay idempotent.
+        let focused = state & crate::view::SF_FOCUSED != 0;
+        if let Some(index) = self.focused {
+            if index < self.children.len() {
+                let child_state = self.children[index].state();
+                let child_focused = child_state & crate::view::SF_FOCUSED != 0;
+                if child_focused != focused {
+                    if focused {
+                        self.children[index].set_state(child_state | crate::view::SF_FOCUSED);
+                        self.children[index].on_focus();
+                    } else {
+                        self.children[index].set_state(child_state & !crate::view::SF_FOCUSED);
+                        self.children[index].on_blur();
+                    }
+                }
+            }
+        }
     }
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn owner_type(&self) -> OwnerType {
@@ -397,8 +532,8 @@ mod tests {
     use crate::command::{CM_CLOSE, CM_OK};
     use crate::core::Rect;
     use crate::view::{
-        Event, EventKind, View, ViewBase, ViewId, OF_POST_PROCESS, OF_PRE_PROCESS, OF_SELECTABLE,
-        SF_DRAGGING, SF_FOCUSED, SF_VISIBLE,
+        Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_POST_PROCESS, OF_PRE_PROCESS,
+        OF_SELECTABLE, SF_DRAGGING, SF_FOCUSED, SF_VISIBLE,
     };
     use crossterm::event::{
         KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
@@ -427,6 +562,15 @@ mod tests {
         fn with_options(bounds: Rect, options: u16) -> Self {
             Self {
                 base: ViewBase::with_options(bounds, options),
+                events_received: RefCell::new(Vec::new()),
+            }
+        }
+
+        fn with_grow_mode(bounds: Rect, mode: GrowMode) -> Self {
+            let mut base = ViewBase::new(bounds);
+            base.set_grow_mode(mode);
+            Self {
+                base,
                 events_received: RefCell::new(Vec::new()),
             }
         }
@@ -480,6 +624,14 @@ mod tests {
 
         fn options(&self) -> u16 {
             self.base.options()
+        }
+
+        fn grow_mode(&self) -> GrowMode {
+            self.base.grow_mode()
+        }
+
+        fn set_grow_mode(&mut self, mode: GrowMode) {
+            self.base.set_grow_mode(mode);
         }
 
         fn as_any(&self) -> &dyn Any {
@@ -559,6 +711,119 @@ mod tests {
 
         group.set_bounds(Rect::new(5, 5, 60, 30)); // resize only
         assert_eq!(group.child_by_id(id).unwrap().bounds(), before);
+    }
+
+    #[test]
+    fn test_container_set_bounds_grow_hi_stretches() {
+        // GROW_HI_X | GROW_HI_Y: child keeps its origin and absorbs the deltas.
+        let mut group = Container::new(Rect::new(0, 0, 40, 20));
+        let id = group.add(Box::new(TestView::with_grow_mode(
+            Rect::new(2, 2, 10, 4),
+            GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y,
+        )));
+        let before = group.child_by_id(id).unwrap().bounds();
+
+        group.set_bounds(Rect::new(0, 0, 60, 30));
+
+        let after = group.child_by_id(id).unwrap().bounds();
+        assert_eq!(after.x, before.x);
+        assert_eq!(after.y, before.y);
+        assert_eq!(after.width, before.width + 20);
+        assert_eq!(after.height, before.height + 10);
+    }
+
+    #[test]
+    fn test_container_set_bounds_grow_all_translates_without_resize() {
+        // GROW_ALL moves both edges per axis: the size is preserved and the
+        // child translates with the container's size delta (gfGrowAll).
+        let mut group = Container::new(Rect::new(0, 0, 40, 20));
+        let id = group.add(Box::new(TestView::with_grow_mode(
+            Rect::new(2, 2, 10, 4),
+            GrowMode::GROW_ALL,
+        )));
+        let before = group.child_by_id(id).unwrap().bounds();
+
+        group.set_bounds(Rect::new(0, 0, 60, 30));
+
+        let after = group.child_by_id(id).unwrap().bounds();
+        assert_eq!(after.x, before.x + 20);
+        assert_eq!(after.y, before.y + 10);
+        assert_eq!(after.width, before.width);
+        assert_eq!(after.height, before.height);
+    }
+
+    #[test]
+    fn test_container_set_bounds_none_keeps_size_follows_move() {
+        // GROW_NONE: child keeps its size but follows the container origin.
+        let mut group = Container::new(Rect::new(0, 0, 40, 20));
+        let id = group.add(Box::new(TestView::new(Rect::new(5, 3, 10, 2))));
+
+        group.set_bounds(Rect::new(7, 9, 40, 20));
+
+        assert_eq!(
+            group.child_by_id(id).unwrap().bounds(),
+            Rect::new(12, 12, 10, 2)
+        );
+    }
+
+    #[test]
+    fn test_container_set_bounds_grow_lo_x_anchors_right_edge() {
+        // GROW_LO_X: the right edge stays put while the left edge follows.
+        let mut group = Container::new(Rect::new(0, 0, 40, 20));
+        let id = group.add(Box::new(TestView::with_grow_mode(
+            Rect::new(10, 2, 20, 4),
+            GrowMode::GROW_LO_X,
+        )));
+        let before = group.child_by_id(id).unwrap().bounds();
+
+        group.set_bounds(Rect::new(0, 0, 50, 20));
+
+        let after = group.child_by_id(id).unwrap().bounds();
+        assert_eq!(after.x + after.width, before.x + before.width);
+        assert_eq!(after.x, before.x + 10);
+        assert_eq!(after.width, before.width - 10);
+    }
+
+    #[test]
+    fn test_container_set_bounds_grow_rel_scales_proportionally() {
+        // GROW_REL: halving the container halves position and size.
+        let mut group = Container::new(Rect::new(0, 0, 40, 20));
+        let id = group.add(Box::new(TestView::with_grow_mode(
+            Rect::new(10, 5, 20, 10),
+            GrowMode::GROW_REL,
+        )));
+
+        group.set_bounds(Rect::new(0, 0, 20, 10));
+
+        assert_eq!(
+            group.child_by_id(id).unwrap().bounds(),
+            Rect::new(5, 2, 10, 5)
+        );
+    }
+
+    #[test]
+    fn test_container_grow_rel_handles_large_rects() {
+        // Large (u16-sized) rectangles overflowed `i32` in the proportional
+        // multiplication; the `i64` math must not panic and must scale up.
+        let mut group = Container::new(Rect::new(0, 0, 60_000, 60_000));
+        let id = group.add(Box::new(TestView::with_grow_mode(
+            Rect::new(0, 0, 40_000, 40_000),
+            GrowMode::GROW_REL,
+        )));
+
+        group.set_bounds(Rect::new(0, 0, 65_000, 65_000));
+
+        let after = group.child_by_id(id).unwrap().bounds();
+        assert!(
+            after.width > 40_000,
+            "width must scale up, got {}",
+            after.width
+        );
+        assert!(
+            after.height > 40_000,
+            "height must scale up, got {}",
+            after.height
+        );
     }
 
     #[test]
@@ -1051,6 +1316,66 @@ mod tests {
     }
 
     #[test]
+    fn test_container_mouse_capture_follows_dragging_non_focused_child() {
+        // An embedded scrollbar in a non-focused ListBox sets SF_DRAGGING on
+        // its own view; the container must route the gesture to that child,
+        // not only to the focused one.
+        let mut group = Container::new(Rect::new(0, 0, 80, 40));
+        group.add(Box::new(TestView::with_options(
+            Rect::new(0, 0, 10, 5),
+            OF_SELECTABLE,
+        )));
+        group.add(Box::new(TestView::with_options(
+            Rect::new(20, 20, 10, 5),
+            OF_SELECTABLE,
+        )));
+        group.set_focus_to(0);
+
+        let st = group.child_at(1).unwrap().state();
+        group.child_at_mut(1).unwrap().set_state(st | SF_DRAGGING);
+
+        let mut event = mouse_event_at(50, 30, MouseEventKind::Drag(MouseButton::Left));
+        group.handle_event(&mut event);
+
+        let dragging = group
+            .child_at(1)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TestView>()
+            .unwrap();
+        let focused = group
+            .child_at(0)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<TestView>()
+            .unwrap();
+        assert_eq!(
+            dragging.events(),
+            vec!["mouse"],
+            "non-focused dragging child must keep the pointer"
+        );
+        assert!(
+            focused.events().is_empty(),
+            "focused but idle child must not receive the drag"
+        );
+    }
+
+    #[test]
+    fn test_relative_child_bounds_clamps_large_quotient() {
+        // width * new_w overflows i32 (but not i64); the result must be
+        // clamped before narrowing instead of wrapping to a negative value.
+        let mapped = relative_child_bounds(
+            Rect::new(0, 0, u16::MAX, 1),
+            Rect::new(0, 0, 1, 1),
+            Rect::new(0, 0, u16::MAX, 1),
+        )
+        .expect("old rect has extent");
+
+        assert_eq!(mapped.x, 0);
+        assert_eq!(mapped.width, u16::MAX);
+    }
+
+    #[test]
     fn test_container_resize_event_all_children() {
         let mut group = Container::new(Rect::new(0, 0, 80, 40));
 
@@ -1149,6 +1474,61 @@ mod tests {
             group.focused_index(),
             Some(0),
             "focus must not move away from first child when second is added"
+        );
+    }
+
+    #[test]
+    fn test_container_set_state_propagates_focus_to_focused_child() {
+        let mut group = Container::new(Rect::new(0, 0, 80, 40));
+        group.add(Box::new(TestView::with_options(
+            Rect::new(0, 0, 10, 2),
+            OF_SELECTABLE,
+        )));
+        group.add(Box::new(TestView::with_options(
+            Rect::new(0, 3, 10, 2),
+            OF_SELECTABLE,
+        )));
+        group.set_focus_to(1);
+
+        // Focus the container: only the focused child receives SF_FOCUSED.
+        group.set_state(group.state() | SF_FOCUSED);
+        assert_ne!(
+            group.child_at(1).unwrap().state() & SF_FOCUSED,
+            0,
+            "focused child must receive SF_FOCUSED"
+        );
+        assert_eq!(
+            group.child_at(0).unwrap().state() & SF_FOCUSED,
+            0,
+            "unfocused child must not receive SF_FOCUSED"
+        );
+
+        // Blur the container: the bit clears on the focused child.
+        group.set_state(group.state() & !SF_FOCUSED);
+        assert_eq!(
+            group.child_at(1).unwrap().state() & SF_FOCUSED,
+            0,
+            "clearing the container focus must clear it on the child"
+        );
+        assert_eq!(group.child_at(0).unwrap().state() & SF_FOCUSED, 0);
+    }
+
+    #[test]
+    fn test_container_add_to_focused_container_focuses_first_child() {
+        let mut group = Container::new(Rect::new(0, 0, 80, 40));
+        // Focus the empty container first.
+        group.set_state(group.state() | SF_FOCUSED);
+
+        group.add(Box::new(TestView::with_options(
+            Rect::new(0, 0, 10, 2),
+            OF_SELECTABLE,
+        )));
+
+        assert_eq!(group.focused_index(), Some(0));
+        assert_ne!(
+            group.child_at(0).unwrap().state() & SF_FOCUSED,
+            0,
+            "a child added to an already-focused container must be focused"
         );
     }
 

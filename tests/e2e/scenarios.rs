@@ -11,8 +11,7 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use crate::harness::{
-    expect_known_bug, wait_until, Attr, CheckFailure, Color, Grid, Harness, Rect80,
-    REACTION_TIMEOUT,
+    wait_until, Attr, CheckFailure, Color, Grid, Harness, Rect80, REACTION_TIMEOUT,
 };
 
 // ---------------------------------------------------------------------------
@@ -401,21 +400,24 @@ fn line_index(row: &str, known: &[&str]) -> usize {
 }
 
 // ---------------------------------------------------------------------------
-// 3 — editor black holes (#73)
+// 3 — editor black holes (#73) — promoted with the interior-fill fix
 // ---------------------------------------------------------------------------
 
 #[test]
 #[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
-fn scenario_3_editor_no_black_holes_expected_fail_73() {
+fn scenario_3_editor_no_black_holes() {
     let Some(harness) = Harness::start() else {
         return;
     };
 
-    // The black holes are not `Color::Default` in the Dark theme: scrolled
-    // cells fall back to the window background `Rgb(30, 30, 30)` instead of the
-    // editor's `Ansi(4)`. The check therefore compares every interior cell with
-    // the majority background, not only against `Color::Default`.
-    expect_known_bug("73", || check_editor_background(&harness).map(|_| ()));
+    // The check compares every interior cell with the majority background, not
+    // only against `Color::Default`, because the Dark theme's holes were the
+    // window background `Rgb(30, 30, 30)` instead of the editor's `Ansi(4)`.
+    match check_editor_background(&harness) {
+        Ok(summary) => println!("scenario 3 (#73): {summary}"),
+        Err(CheckFailure::Reproduced(reason)) => panic!("#73 reproduced: {reason}"),
+        Err(CheckFailure::Setup(reason)) => panic!("scenario 3 setup: {reason}"),
+    }
 }
 
 fn check_editor_background(harness: &Harness) -> Result<String, CheckFailure> {
@@ -476,6 +478,11 @@ fn check_editor_background(harness: &Harness) -> Result<String, CheckFailure> {
 
     let after = harness.capture();
     let scrolled = after.row_text(interior.y) != reference;
+    if !scrolled {
+        return Err(CheckFailure::Reproduced(
+            "the editor did not scroll; the background check would be vacuous".to_owned(),
+        ));
+    }
     let holes: Vec<(u16, u16, Color)> = interior_cells(interior)
         .filter(|(x, y)| after.bg_at(*x, *y) != majority)
         .map(|(x, y)| (x, y, after.bg_at(x, y)))
@@ -526,7 +533,7 @@ fn interior_cells(rect: Rect80) -> impl Iterator<Item = (u16, u16)> {
 
 #[test]
 #[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
-fn scenario_4_cursor_visible_per_theme_expected_fail_71() {
+fn scenario_4_cursor_visible_per_theme() {
     let Some(harness) = Harness::start() else {
         return;
     };
@@ -538,7 +545,17 @@ fn scenario_4_cursor_visible_per_theme_expected_fail_71() {
     );
     println!("scenario 4: discovered themes {themes:?}");
 
-    expect_known_bug("71", || check_cursor_per_theme(&harness, &themes));
+    // #71 is fixed: the cursor must now be visible in every theme. A setup
+    // failure is not an acceptable outcome and panics separately.
+    match check_cursor_per_theme(&harness, &themes) {
+        Ok(()) => {}
+        Err(CheckFailure::Setup(reason)) => {
+            panic!("#71 check could not run (setup failure): {reason}");
+        }
+        Err(CheckFailure::Reproduced(reason)) => {
+            panic!("cursor must be visible in every theme (#71): {reason}");
+        }
+    }
 }
 
 fn discover_themes(harness: &Harness) -> Vec<String> {
@@ -706,4 +723,411 @@ fn scenario_5_link_click_reports_opened() {
     );
 
     println!("scenario 5: status line = {status:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 6 — menu opens by mouse and F10, theme switching actually recolours
+// ---------------------------------------------------------------------------
+
+/// Representative background colours that change with the active theme.
+fn theme_signature(grid: &Grid) -> Vec<Color> {
+    [(0_u16, 0_u16), (0, 23), (79, 22)]
+        .iter()
+        .map(|&(x, y)| grid.bg_at(x, y))
+        .collect()
+}
+
+/// Text drawn at `(x, y)` for `width` cells, trimmed.
+fn text_at(grid: &Grid, x: u16, y: u16, width: u16) -> String {
+    grid.row_text(y)
+        .chars()
+        .skip(usize::from(x))
+        .take(usize::from(width))
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_6_menu_switches_theme_by_mouse_and_keyboard() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+
+    let themes = discover_themes(&harness);
+    assert!(
+        themes.len() >= 3,
+        "need at least three themes in the Window menu, got {themes:?}"
+    );
+    let before = theme_signature(&harness.capture());
+
+    // Mouse: open Window and pick the second theme.
+    assert!(
+        harness.click_text("Window"),
+        "menu bar entry 'Window' not found"
+    );
+    assert!(
+        harness.wait_for_text("Theme: ", REACTION_TIMEOUT),
+        "Window dropdown did not open by mouse"
+    );
+    let mouse_theme = themes[1].clone();
+    assert!(
+        harness.click_text(&format!("Theme: {mouse_theme}")),
+        "menu item 'Theme: {mouse_theme}' not clickable"
+    );
+    assert!(
+        wait_until(REACTION_TIMEOUT, || !harness.contains_text("Theme: ")),
+        "dropdown did not close after the mouse click"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    let after_mouse = theme_signature(&harness.capture());
+    assert_ne!(
+        before, after_mouse,
+        "mouse theme switch to {mouse_theme} did not change the colours"
+    );
+
+    // Keyboard: F10 -> Window -> Down into the list -> theme entry -> Enter.
+    harness.send_key("F10");
+    std::thread::sleep(Duration::from_millis(120));
+    harness.send_key("Right");
+    std::thread::sleep(Duration::from_millis(80));
+    harness.send_key("Right");
+    std::thread::sleep(Duration::from_millis(80));
+    harness.send_key("Down");
+    std::thread::sleep(Duration::from_millis(120));
+    let keyboard_index = themes
+        .iter()
+        .position(|theme| theme == &themes[2])
+        .expect("third theme must exist");
+    // The opening Down already lands on Cascade, the first entry. From there
+    // Close, Close All and the theme rows follow; separators are skipped by the
+    // menu selection, so the third theme is 3 + index entries down.
+    for _ in 0..(3 + keyboard_index) {
+        harness.send_key("Down");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    harness.send_key("Enter");
+    std::thread::sleep(Duration::from_millis(200));
+    let after_keyboard = theme_signature(&harness.capture());
+    assert_ne!(
+        after_mouse, after_keyboard,
+        "keyboard theme switch to {} did not change the colours",
+        themes[2]
+    );
+
+    // F2 must cycle the theme as well.
+    harness.send_key("F2");
+    std::thread::sleep(Duration::from_millis(200));
+    let after_f2 = theme_signature(&harness.capture());
+    assert_ne!(
+        after_keyboard, after_f2,
+        "F2 did not change the theme colours"
+    );
+
+    println!(
+        "scenario 6: themes={themes:?} mouse={after_mouse:?} keyboard={after_keyboard:?} f2={after_f2:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7 — ListBox scrolls by wheel, page keys and its embedded scrollbar
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_7_listbox_scrolls_by_wheel_keys_and_scrollbar() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+
+    // Tile: the ListBox Demo window becomes visible, but its interior is only a
+    // few rows high. The window must clamp the ListBox to that visible viewport,
+    // otherwise wheel steps select rows that are clipped away (#77).
+    assert!(
+        harness.click_text("Window"),
+        "menu bar entry 'Window' not found"
+    );
+    assert!(
+        harness.wait_for_text("Tile", REACTION_TIMEOUT),
+        "Window dropdown did not open"
+    );
+    assert!(harness.click_text("Tile"), "menu item 'Tile' not found");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let grid = harness.capture();
+    let (bx, by) = grid
+        .find_text("Apple")
+        .expect("ListBox first item not visible after Tile");
+    harness.click(bx + 2, by);
+    std::thread::sleep(Duration::from_millis(150));
+
+    assert_eq!(
+        text_at(&harness.capture(), bx, by, 10),
+        "Apple",
+        "ListBox must start at the first item"
+    );
+
+    // Wheel: one row per event; four events reach the bottom of the viewport.
+    for _ in 0..4 {
+        harness.wheel_down(bx + 2, by + 1);
+        std::thread::sleep(Duration::from_millis(60));
+    }
+    let after_wheel = text_at(&harness.capture(), bx, by, 10);
+    assert_eq!(
+        after_wheel, "Banana",
+        "wheel did not scroll the ListBox viewport"
+    );
+
+    // Keys: PageDown moves a whole viewport.
+    harness.send_key("PageDown");
+    std::thread::sleep(Duration::from_millis(120));
+    let after_page = text_at(&harness.capture(), bx, by, 10);
+    assert_eq!(
+        after_page, "Fig",
+        "PageDown did not scroll the ListBox viewport"
+    );
+
+    // Scrollbar: a track click below the thumb pages down.
+    let sb_col = bx + 17;
+    harness.click(sb_col, by + 2);
+    std::thread::sleep(Duration::from_millis(150));
+    let after_track = text_at(&harness.capture(), bx, by, 10);
+    assert_eq!(
+        after_track, "Lemon",
+        "scrollbar track click did not page the ListBox"
+    );
+
+    // Scrollbar: the down arrow steps the selection and keeps it visible.
+    harness.click(sb_col, by + 3);
+    std::thread::sleep(Duration::from_millis(150));
+    let after_arrow = text_at(&harness.capture(), bx, by, 10);
+    assert_eq!(
+        after_arrow, "Mango",
+        "scrollbar down arrow did not scroll the ListBox"
+    );
+
+    println!(
+        "scenario 7: list top after wheel={after_wheel:?} page={after_page:?} \
+         track={after_track:?} arrow={after_arrow:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8 — resizing the Editor grows its content with the interior (GrowMode)
+// ---------------------------------------------------------------------------
+
+const EDITOR_TITLE: &str = "Editor — demo.rs";
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_8_editor_resize_fills_interior() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+
+    // Raise and focus the Editor so it uses the focused memo background.
+    assert!(
+        harness.click_text("//! turbo-tui"),
+        "editor anchor not found"
+    );
+    assert!(
+        wait_until(REACTION_TIMEOUT, || harness
+            .capture()
+            .window_rect(EDITOR_TITLE)
+            .is_some()),
+        "editor frame did not become visible"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+
+    let grid = harness.capture();
+    let outer = grid
+        .window_rect(EDITOR_TITLE)
+        .expect("editor frame not found");
+    // One border cell on each side; the vertical frame scrollbar sits ON the
+    // right border, so the inner rect is pure editor content.
+    let inner = outer.inner(grid.width, grid.height);
+    let initial_majority = majority_bg(&grid, inner);
+
+    // Grow 8 columns to the right via the bottom-right resize grip.
+    harness.drag(
+        (outer.right(), outer.bottom()),
+        (outer.right() + 8, outer.bottom()),
+        4,
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let (grown, grown_majority) = assert_editor_fills_interior(&harness, "grown");
+    assert_eq!(
+        grown.width,
+        inner.width + 8,
+        "grown inner width {} is not 8 cells wider than initial {} (grown rect {grown:?})",
+        grown.width,
+        inner.width
+    );
+
+    // Shrink 20 columns to the left from the new grip.
+    let grip_x = grown.right() + 1;
+    let grip_y = grown.bottom() + 1;
+    harness.drag((grip_x, grip_y), (grip_x.saturating_sub(20), grip_y), 4);
+    std::thread::sleep(Duration::from_millis(200));
+    let (shrunk, shrunk_majority) = assert_editor_fills_interior(&harness, "shrunk");
+    assert_eq!(
+        shrunk.width,
+        grown.width - 20,
+        "shrunk inner width {} is not 20 cells narrower than grown {} (shrunk rect {shrunk:?})",
+        shrunk.width,
+        grown.width
+    );
+
+    // Scroll to the end of the buffer and then maximize: the viewport reaches
+    // the blank line at `examples/demo.rs:499` and has rows below the last
+    // buffer line. Both used to keep the window background, which is the same
+    // empty-line/past-end path as #73.
+    harness.click(shrunk.x + shrunk.width / 2, shrunk.y + shrunk.height / 2);
+    for _ in 0..40 {
+        harness.send_key("PageDown");
+    }
+    std::thread::sleep(Duration::from_millis(200));
+
+    let grid = harness.capture();
+    let before_zoom = grid
+        .window_rect(EDITOR_TITLE)
+        .expect("editor frame not found before maximizing");
+    let maximize_x = (before_zoom.x..=before_zoom.right())
+        .rev()
+        .find(|&x| {
+            grid.cell(x, before_zoom.y)
+                .is_some_and(|cell| matches!(cell.symbol.as_str(), "□" | "◻"))
+        })
+        .unwrap_or_else(|| panic!("maximize gadget not found on {before_zoom:?}"));
+    harness.click(maximize_x, before_zoom.y);
+    std::thread::sleep(Duration::from_millis(300));
+    let (zoomed, zoomed_majority) = assert_editor_fills_interior(&harness, "maximized-at-end");
+    assert!(
+        zoomed.height > shrunk.height,
+        "maximized interior {zoomed:?} is not taller than the shrunk interior {shrunk:?}"
+    );
+
+    println!(
+        "scenario 8: inner initial={inner:?} ({initial_majority:?}) \
+         grown={grown:?} ({grown_majority:?}) shrunk={shrunk:?} ({shrunk_majority:?}) \
+         zoomed={zoomed:?} ({zoomed_majority:?})"
+    );
+}
+
+/// Asserts the Editor content covers `frame`'s whole interior with the focused
+/// memo background, then returns the measured `(interior, majority)`.
+///
+/// A hole is any interior cell whose background differs from the interior's
+/// majority background. This is the resize regression: a window-background
+/// column appears when the editor does not grow with the interior, and empty
+/// lines or rows below the last buffer line keep the window background (#73).
+fn assert_editor_fills_interior(harness: &Harness, label: &str) -> (Rect80, Color) {
+    let grid = harness.capture();
+    let outer = grid
+        .window_rect(EDITOR_TITLE)
+        .unwrap_or_else(|| panic!("{label}: editor frame not found"));
+    let inner = outer.inner(grid.width, grid.height);
+    let majority = majority_bg(&grid, inner);
+    let holes: Vec<(u16, u16, Color)> = interior_cells(inner)
+        .filter(|&(x, y)| grid.bg_at(x, y) != majority)
+        .map(|(x, y)| (x, y, grid.bg_at(x, y)))
+        .collect();
+
+    assert!(
+        holes.is_empty(),
+        "{label}: editor does not fill interior {inner:?} in frame {outer:?}: \
+         {} cell(s) differ from the majority background {majority:?}, first holes {:?}",
+        holes.len(),
+        &holes[..holes.len().min(8)]
+    );
+    assert_eq!(
+        majority,
+        Color::Ansi(4),
+        "{label}: interior {inner:?} majority background {majority:?} is not the \
+         Dark theme focused-memo Blue (ANSI 4)"
+    );
+
+    (inner, majority)
+}
+
+// ---------------------------------------------------------------------------
+// 9 — the ListBox scrollbar is the shared ScrollBar and shows hover
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_9_listbox_scrollbar_hover_changes_attributes() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+
+    // Tile exactly like scenario 7 so the ListBox is visible and usable.
+    assert!(
+        harness.click_text("Window"),
+        "menu bar entry 'Window' not found"
+    );
+    assert!(
+        harness.wait_for_text("Tile", REACTION_TIMEOUT),
+        "Window dropdown did not open"
+    );
+    assert!(harness.click_text("Tile"), "menu item 'Tile' not found");
+    std::thread::sleep(Duration::from_millis(300));
+
+    let grid = harness.capture();
+    let (bx, by) = grid
+        .find_text("Apple")
+        .expect("ListBox first item not visible after Tile");
+    harness.click(bx + 2, by);
+    std::thread::sleep(Duration::from_millis(150));
+
+    // The scrollbar is the last ListBox column; the ListBox is 18 wide.
+    let sb_col = bx + 17;
+
+    // Find a track cell: the thumb and arrow hover colours match their normal
+    // colours in the Dark theme, so only the track shows a hover change.
+    let track_row = (by + 1..=by + 3)
+        .find(|&row| {
+            grid.cell(sb_col, row)
+                .is_some_and(|cell| cell.symbol == "░")
+        })
+        .unwrap_or(by + 2);
+    let track_symbol = grid
+        .cell(sb_col, track_row)
+        .map_or_else(String::new, |cell| cell.symbol.clone());
+    assert_eq!(
+        track_symbol, "░",
+        "ListBox scrollbar cell ({sb_col},{track_row}) is {track_symbol:?}, expected track '░'"
+    );
+
+    // Clear hover over the item area, then read the un-hovered track cell.
+    harness.mouse_move(bx + 2, by);
+    std::thread::sleep(Duration::from_millis(150));
+    let before = harness
+        .capture()
+        .cell(sb_col, track_row)
+        .cloned()
+        .expect("track cell before hover");
+
+    // Hover the track cell and read it again.
+    harness.mouse_move(sb_col, track_row);
+    std::thread::sleep(Duration::from_millis(150));
+    let after = harness
+        .capture()
+        .cell(sb_col, track_row)
+        .cloned()
+        .expect("track cell after hover");
+
+    assert_ne!(
+        before, after,
+        "scenario 9: ListBox scrollbar track at ({sb_col},{track_row}) did not change \
+         on hover: before={before:?} after={after:?}"
+    );
+    assert!(
+        before.fg != after.fg || before.bg != after.bg,
+        "scenario 9: ListBox scrollbar track at ({sb_col},{track_row}) changed only \
+         attributes, not fg/bg: before={before:?} after={after:?}"
+    );
+
+    println!("scenario 9: track=({sb_col},{track_row}) before={before:?} after={after:?}");
 }

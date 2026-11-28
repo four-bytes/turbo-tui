@@ -17,7 +17,7 @@ use crate::cell_skin::ButtonTray;
 use crate::core::Rect;
 use crate::scrollbar::ScrollBar;
 use crate::theme;
-use crate::view::{Event, View, ViewBase, ViewId, SF_DRAGGING, SF_FOCUSED, SF_RESIZING};
+use crate::view::{Event, GrowMode, View, ViewBase, ViewId, SF_DRAGGING, SF_FOCUSED, SF_RESIZING};
 use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 use std::any::Any;
 
@@ -912,6 +912,14 @@ impl View for Frame {
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

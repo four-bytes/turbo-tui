@@ -27,7 +27,8 @@ use crate::core::{Position, Rect};
 use crate::frame::{Frame, FrameConfig, FrameType};
 use crate::theme;
 use crate::view::{
-    Event, EventKind, View, ViewBase, ViewId, SF_DRAGGING, SF_FOCUSED, SF_MINIMIZED, SF_RESIZING,
+    Event, EventKind, GrowMode, View, ViewBase, ViewId, SF_DRAGGING, SF_FOCUSED, SF_MINIMIZED,
+    SF_RESIZING,
 };
 use crossterm::event::{MouseButton, MouseEventKind};
 use std::any::Any;
@@ -549,33 +550,16 @@ impl Window {
     /// Update bounds for window, frame, and interior simultaneously.
     ///
     /// This is critical for keeping frame, interior, and base in sync.
+    ///
+    /// Resizing propagates through the interior container to every child: each
+    /// child's [`GrowMode`](crate::view::GrowMode) decides whether it stretches,
+    /// stays anchored, or maps proportionally. Minimize and restore are
+    /// symmetric because the restore applies the inverted deltas.
     fn update_bounds(&mut self, new_bounds: Rect) {
-        let old_interior = self.interior.bounds();
-        let fills_old_interior: Vec<bool> = (0..self.interior.child_count())
-            .map(|i| {
-                self.interior.child_at(i).is_some_and(|child| {
-                    let b = child.bounds();
-                    b.width == old_interior.width && b.height == old_interior.height
-                })
-            })
-            .collect();
-
         self.base.set_bounds(new_bounds);
         self.frame.set_bounds(new_bounds);
         let interior_rect = self.frame.interior_area();
-        // Container::set_bounds translates every child by the interior delta and
-        // keeps its size. That preserves relative layouts; only children that
-        // filled the old interior are stretched below.
         self.interior.set_bounds(interior_rect);
-
-        for (i, filled) in fills_old_interior.into_iter().enumerate() {
-            if filled {
-                if let Some(child) = self.interior.child_at_mut(i) {
-                    child.set_bounds(interior_rect);
-                }
-            }
-        }
-
         self.update_scrollbar_params();
         self.sync_from_self_scrolling_child();
     }
@@ -1076,11 +1060,16 @@ impl View for Window {
                         }
                     }
 
-                    // Mouse up — end drag/resize
+                    // Mouse up — end drag/resize, then release interior captures
                     MouseEventKind::Up(MouseButton::Left) => {
                         if self.is_dragging() || self.is_resizing() {
                             self.end_drag_resize();
                             event.clear();
+                        } else if !self.is_minimized() {
+                            // An embedded scrollbar (e.g. a ListBox bar) owns
+                            // SF_DRAGGING in the interior and must see the
+                            // release, otherwise later drags keep scrolling.
+                            self.interior.handle_event(event);
                         }
                     }
 
@@ -1194,10 +1183,25 @@ impl View for Window {
         if let Some(sb) = self.frame.h_scrollbar_mut() {
             sb.set_active(is_focused);
         }
+        // Propagate focus to the interior container so its focused child
+        // reflects the window focus (cursor visibility, active scrollbars).
+        if is_focused {
+            self.interior.set_state(self.interior.state() | SF_FOCUSED);
+        } else {
+            self.interior.set_state(self.interior.state() & !SF_FOCUSED);
+        }
     }
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -1220,11 +1224,12 @@ mod tests {
     use crate::command::{CM_CLOSE, CM_MINIMIZE, CM_ZOOM};
     use crate::editor::Editor;
     use crate::frame::{FrameConfig, FrameType};
+    use crate::listbox::ListBox;
     use crate::memo::Memo;
     use crate::scrollbar::ScrollBar;
     use crate::static_text::StaticText;
     use crate::theme::Theme;
-    use crate::view::{EventKind, SF_DRAGGING, SF_FOCUSED, SF_MINIMIZED, SF_RESIZING};
+    use crate::view::{EventKind, GrowMode, SF_DRAGGING, SF_FOCUSED, SF_MINIMIZED, SF_RESIZING};
     use crossterm::event::{
         KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
     };
@@ -1550,6 +1555,33 @@ mod tests {
             win.frame().state() & SF_FOCUSED,
             0,
             "SF_FOCUSED removal should propagate to frame"
+        );
+    }
+
+    #[test]
+    fn test_window_focus_propagates_to_interior_child() {
+        setup_theme();
+        let mut win = Window::new(Rect::new(0, 0, 30, 15), "Test");
+        let interior = win.frame().interior_area();
+        let items: Vec<String> = (0..15).map(|i| format!("Item {i:02}")).collect();
+        win.add(Box::new(
+            ListBox::new(Rect::new(0, 0, interior.width, interior.height)).with_items(items),
+        ));
+
+        // Focus the window: the focused interior child must carry SF_FOCUSED.
+        win.set_state(win.state() | SF_FOCUSED);
+        assert_ne!(
+            win.interior().child_at(0).unwrap().state() & SF_FOCUSED,
+            0,
+            "focused interior child must receive SF_FOCUSED"
+        );
+
+        // Blur the window: the bit clears again.
+        win.set_state(win.state() & !SF_FOCUSED);
+        assert_eq!(
+            win.interior().child_at(0).unwrap().state() & SF_FOCUSED,
+            0,
+            "clearing window focus must clear the interior child focus"
         );
     }
 
@@ -2169,10 +2201,13 @@ mod tests {
         let mut win = Window::new(Rect::new(0, 0, 40, 20), "Test");
         let old_interior = win.frame().interior_area();
         win.add(Box::new(StaticText::new(Rect::new(1, 1, 10, 1), "partial")));
-        win.add(Box::new(StaticText::new(
-            Rect::new(0, 0, old_interior.width, old_interior.height),
-            "fill",
-        )));
+        win.add(Box::new(
+            StaticText::new(
+                Rect::new(0, 0, old_interior.width, old_interior.height),
+                "fill",
+            )
+            .with_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y),
+        ));
 
         win.set_bounds(Rect::new(0, 0, 60, 30));
         let new_interior = win.frame().interior_area();
@@ -2203,6 +2238,9 @@ mod tests {
             }
             fn set_bounds(&mut self, b: Rect) {
                 self.base.set_bounds(b);
+            }
+            fn grow_mode(&self) -> GrowMode {
+                GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y
             }
             fn draw(&self, _canvas: &mut dyn Canvas, _clip: Rect) {}
             fn handle_event(&mut self, _event: &mut Event) {}
@@ -2254,6 +2292,117 @@ mod tests {
         assert_ne!(
             child_bounds_after, child_bounds_before,
             "child bounds should have changed on resize"
+        );
+    }
+
+    #[test]
+    fn test_window_shrink_grow_mode_child_matches_interior() {
+        setup_theme();
+        let mut win = Window::new(Rect::new(0, 0, 24, 12), "Test");
+        let old_interior = win.frame().interior_area();
+        win.add(Box::new(
+            StaticText::new(
+                Rect::new(0, 0, old_interior.width, old_interior.height),
+                "grow",
+            )
+            .with_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y),
+        ));
+
+        win.set_bounds(Rect::new(0, 0, 12, 6));
+        let new_interior = win.frame().interior_area();
+        let child = win.interior().child_at(0).unwrap().bounds();
+
+        assert_eq!(
+            (child.width, child.height),
+            (new_interior.width, new_interior.height),
+            "growing child must shrink to the new interior: {child:?} vs {new_interior:?}"
+        );
+        assert!(
+            child.x + child.width <= new_interior.x + new_interior.width,
+            "child must not extend past the shrunk interior: {child:?} vs {new_interior:?}"
+        );
+        assert!(
+            child.y + child.height <= new_interior.y + new_interior.height,
+            "child must not extend past the shrunk interior: {child:?} vs {new_interior:?}"
+        );
+    }
+
+    #[test]
+    fn test_window_shrink_leaves_oversized_content_child() {
+        setup_theme();
+        let mut win = Window::new(Rect::new(0, 0, 24, 12), "Test")
+            .with_scrollbars(true, false)
+            .with_content_size(60, 30);
+        win.add(Box::new(StaticText::new(Rect::new(1, 1, 55, 1), "wide")));
+
+        win.set_bounds(Rect::new(0, 0, 16, 8));
+        let child = win.interior().child_at(0).unwrap().bounds();
+
+        assert_eq!(
+            child.width, 55,
+            "oversized content stays for frame scrolling"
+        );
+    }
+
+    #[test]
+    fn test_window_minimize_restore_keeps_partial_child() {
+        setup_theme();
+        let mut win = Window::new(Rect::new(0, 0, 24, 12), "Test");
+        win.add(Box::new(StaticText::new(Rect::new(1, 1, 6, 1), "partial")));
+        let before = win.interior().child_at(0).unwrap().bounds();
+
+        win.minimize();
+        win.restore();
+
+        let after = win.interior().child_at(0).unwrap().bounds();
+        assert_eq!(after, before, "partial child must survive minimize/restore");
+    }
+
+    #[test]
+    fn test_window_minimize_restore_keeps_growing_child_size() {
+        setup_theme();
+        let mut win = Window::new(Rect::new(0, 0, 24, 12), "Test");
+        let interior = win.frame().interior_area();
+        win.add(Box::new(
+            StaticText::new(Rect::new(0, 0, interior.width, interior.height), "grow")
+                .with_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y),
+        ));
+        let before = win.interior().child_at(0).unwrap().bounds();
+
+        win.minimize();
+        win.restore();
+
+        let after = win.interior().child_at(0).unwrap().bounds();
+        assert_eq!(
+            after, before,
+            "growing child must return to its original bounds after minimize/restore"
+        );
+    }
+
+    #[test]
+    fn test_window_resize_editor_fills_interior() {
+        setup_theme();
+        let mut win = Window::new(Rect::new(0, 0, 40, 20), "Test");
+        let old_interior = win.frame().interior_area();
+        win.add(Box::new(Editor::new(Rect::new(
+            0,
+            0,
+            old_interior.width,
+            old_interior.height,
+        ))));
+
+        win.set_bounds(Rect::new(0, 0, 60, 30));
+        assert_eq!(
+            win.interior().child_at(0).unwrap().bounds(),
+            win.frame().interior_area(),
+            "editor must fill the grown interior"
+        );
+
+        win.set_bounds(Rect::new(0, 0, 24, 12));
+        assert_eq!(
+            win.interior().child_at(0).unwrap().bounds(),
+            win.frame().interior_area(),
+            "editor must fill the shrunk interior"
         );
     }
 
@@ -2367,6 +2516,31 @@ mod tests {
             win.interior().child_at(0).unwrap().scroll_position().1,
             1,
             "down arrow must reach the editor despite the explicit content size"
+        );
+    }
+
+    #[test]
+    fn test_window_forwards_mouse_up_to_interior_drag() {
+        setup_theme();
+        let mut win = Window::new(Rect::new(0, 0, 40, 12), "List");
+        let interior = win.frame().interior_area();
+        let items: Vec<String> = (0..30).map(|i| format!("Item {i:02}")).collect();
+        win.add(Box::new(
+            ListBox::new(Rect::new(0, 0, interior.width, interior.height)).with_items(items),
+        ));
+        let st = win.interior().child_at(0).unwrap().state();
+        win.interior_mut()
+            .child_at_mut(0)
+            .unwrap()
+            .set_state(st | SF_DRAGGING);
+
+        let mut up = mouse_up(5, 5);
+        win.handle_event(&mut up);
+
+        assert_eq!(
+            win.interior().child_at(0).unwrap().state() & SF_DRAGGING,
+            0,
+            "the interior ListBox must see the release and clear its drag capture"
         );
     }
 

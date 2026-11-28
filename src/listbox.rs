@@ -19,17 +19,15 @@
 //! ```
 
 use crate::canvas::Canvas;
+use crate::command::CM_SCROLL_CHANGED;
 use crate::core::Rect;
+use crate::scrollbar::ScrollBar;
 use crate::theme;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId, OF_SELECTABLE};
+use crate::view::{
+    Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_DRAGGING, SF_FOCUSED,
+};
 use crossterm::event::{KeyCode, MouseButton, MouseEventKind};
 use std::any::Any;
-
-/// Scrollbar characters used when content exceeds visible area.
-const SB_UP: char = '▲';
-const SB_DOWN: char = '▼';
-const SB_TRACK: char = '░';
-const SB_THUMB: char = '█';
 
 /// Scrollable selectable list widget with single-selection model.
 ///
@@ -48,6 +46,11 @@ const SB_THUMB: char = '█';
 /// - Scroll wheel to move selection up/down
 ///
 /// # Visual Style
+///
+/// When content overflows, the right column hosts the shared
+/// [`ScrollBar`](crate::scrollbar::ScrollBar) widget, so it supports hover
+/// highlighting, active/inactive styling, arrows, track paging and thumb
+/// dragging exactly like the frame scrollbars.
 ///
 /// ```text
 /// ┌─────────────────────┐
@@ -68,6 +71,8 @@ pub struct ListBox {
     selected: usize,
     /// Scroll offset (first visible item index).
     scroll: usize,
+    /// Shared scrollbar widget shown in the right column when content overflows.
+    scrollbar: ScrollBar,
 }
 
 impl ListBox {
@@ -80,12 +85,25 @@ impl ListBox {
     /// * `bounds` — Position and size of the list area.
     #[must_use]
     pub fn new(bounds: Rect) -> Self {
+        let mut base = ViewBase::with_options(bounds, OF_SELECTABLE);
+        base.set_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y);
         Self {
-            base: ViewBase::with_options(bounds, OF_SELECTABLE),
+            base,
             items: Vec::new(),
             selected: 0,
             scroll: 0,
+            scrollbar: ScrollBar::vertical(Rect::default()),
         }
+    }
+
+    /// Set the grow mode used when the owning container is resized.
+    ///
+    /// Defaults to [`GrowMode::GROW_HI_X`]`|`[`GrowMode::GROW_HI_Y`] so the
+    /// list fills its window interior.
+    #[must_use]
+    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+        self.base.set_grow_mode(mode);
+        self
     }
 
     /// Set the list items, replacing any existing items.
@@ -234,14 +252,16 @@ impl ListBox {
     /// Number of visible lines in the list area (height of bounds).
     fn visible_lines(&self) -> usize {
         let bounds = self.base.bounds();
-        // Reserve 1 column for optional scrollbar
         usize::from(bounds.height)
     }
 
     /// Whether the scrollbar should be shown.
+    ///
+    /// A bar needs its own column, so a one-column list never treats its only
+    /// column as a scrollbar.
     fn needs_scrollbar(&self) -> bool {
         let bounds = self.base.bounds();
-        self.items.len() > usize::from(bounds.height)
+        bounds.width >= 2 && self.items.len() > usize::from(bounds.height)
     }
 
     /// Clamp scroll offset to valid range.
@@ -259,25 +279,7 @@ impl ListBox {
         if !self.items.is_empty() && self.selected >= self.scroll + visible {
             self.scroll = self.selected.saturating_sub(visible.saturating_sub(1));
         }
-    }
-
-    /// Calculate scrollbar thumb position.
-    fn thumb_position(&self) -> usize {
-        let bounds = self.base.bounds();
-        let visible = usize::from(bounds.height);
-        if visible == 0 || self.items.len() <= visible {
-            return 0;
-        }
-        let track_size = visible.saturating_sub(2); // up + down arrows
-        if track_size == 0 {
-            return 0;
-        }
-        let range = self.items.len().saturating_sub(visible);
-        if range == 0 {
-            return 0;
-        }
-        let pos = self.scroll * track_size / range;
-        pos.min(track_size.saturating_sub(1))
+        self.sync_scrollbar();
     }
 
     /// Check if a mouse position is inside the list bounds.
@@ -288,6 +290,73 @@ impl ListBox {
 
     fn base_bounds(&self) -> Rect {
         self.base.bounds()
+    }
+
+    /// Bounds of the embedded scrollbar: the rightmost column of the list.
+    fn scrollbar_bounds(&self) -> Rect {
+        let b = self.base_bounds();
+        Rect::new(b.x + b.width.saturating_sub(1), b.y, 1, b.height)
+    }
+
+    /// Whether a mouse position lies on the embedded scrollbar column.
+    fn is_on_scrollbar(&self, col: u16, row: u16) -> bool {
+        if !self.needs_scrollbar() {
+            return false;
+        }
+        let b = self.scrollbar_bounds();
+        col >= b.x && col < b.x + b.width && row >= b.y && row < b.y + b.height
+    }
+
+    /// Push the current scroll window into the shared scrollbar widget.
+    fn sync_scrollbar(&mut self) {
+        let bounds = self.scrollbar_bounds();
+        self.scrollbar.set_bounds(bounds);
+        self.scrollbar
+            .set_active(self.base.state() & SF_FOCUSED != 0);
+
+        let visible = usize::from(bounds.height);
+        let max_scroll = self.items.len().saturating_sub(visible);
+        let max = i32::try_from(max_scroll).unwrap_or(i32::MAX);
+        let page_step = i32::try_from(visible.max(1)).unwrap_or(i32::MAX);
+        let value = i32::try_from(self.scroll).unwrap_or(i32::MAX);
+        self.scrollbar.set_params(value, 0, max, page_step, 1);
+    }
+
+    /// Adopt the scrollbar's value as the new scroll window.
+    ///
+    /// The selection is pulled to the nearest visible edge when it fell out of
+    /// the window, but the scroll offset itself is not re-clamped: a track
+    /// click must not be undone by the selection staying in place.
+    fn apply_scrollbar_value(&mut self) {
+        let visible = self.visible_lines();
+        let max_scroll = self.items.len().saturating_sub(visible);
+        self.scroll = usize::try_from(self.scrollbar.value().max(0))
+            .unwrap_or(0)
+            .min(max_scroll);
+
+        if self.items.is_empty() {
+            return;
+        }
+        if self.selected < self.scroll {
+            self.selected = self.scroll;
+        } else if self.selected >= self.scroll + visible {
+            self.selected = (self.scroll + visible).saturating_sub(1);
+        }
+    }
+
+    /// Forward a mouse event to the shared scrollbar and adopt its value.
+    fn forward_to_scrollbar(&mut self, event: &mut Event) {
+        let old_value = self.scrollbar.value();
+        self.scrollbar.handle_event(event);
+        if self.scrollbar.value() != old_value {
+            self.apply_scrollbar_value();
+        }
+        // The scrollbar signals a value change with a broadcast, and a thumb
+        // press is a handled mouse down; both must not leak to the row click.
+        if event.handled || matches!(&event.kind, EventKind::Broadcast(CM_SCROLL_CHANGED)) {
+            event.clear();
+        }
+        self.base.mark_dirty();
     }
 }
 
@@ -367,38 +436,9 @@ impl View for ListBox {
             canvas.fill(row_rect, ' ', normal_style);
         }
 
-        // Draw scrollbar if needed
+        // Draw the shared scrollbar widget in the reserved column.
         if show_scrollbar {
-            let sb_col = bounds.x + bounds.width.saturating_sub(1);
-            if sb_col >= clip.x && sb_col < clip.x + clip.width {
-                let (track_style, thumb_style, arrow_style) = theme::with_current(|t| {
-                    (t.scrollbar_track, t.scrollbar_thumb, t.scrollbar_arrows)
-                });
-
-                let height = usize::from(bounds.height);
-
-                for row_offset in 0..height {
-                    let sb_row = bounds.y + u16::try_from(row_offset).unwrap_or(0);
-                    if sb_row < clip.y || sb_row >= clip.y + clip.height {
-                        continue;
-                    }
-
-                    let (ch, style) = if row_offset == 0 {
-                        (SB_UP, arrow_style)
-                    } else if row_offset >= height.saturating_sub(1) {
-                        (SB_DOWN, arrow_style)
-                    } else {
-                        let track_pos = row_offset - 1;
-                        if track_pos == self.thumb_position() {
-                            (SB_THUMB, thumb_style)
-                        } else {
-                            (SB_TRACK, track_style)
-                        }
-                    };
-
-                    canvas.put_char(sb_col, sb_row, ch, style, clip);
-                }
-            }
+            self.scrollbar.draw(canvas, clip);
         }
     }
 
@@ -407,7 +447,7 @@ impl View for ListBox {
             return;
         }
 
-        match &event.kind {
+        match event.kind.clone() {
             EventKind::Key(key) => {
                 if self.items.is_empty() {
                     return;
@@ -445,15 +485,39 @@ impl View for ListBox {
                 }
             }
             EventKind::Mouse(mouse) => match mouse.kind {
+                MouseEventKind::Moved => {
+                    // Always forward so the bar clears its own hover when the
+                    // pointer is outside the column.
+                    self.scrollbar.handle_event(event);
+                    self.base.mark_dirty();
+                }
                 MouseEventKind::Down(MouseButton::Left) => {
-                    if self.is_inside(mouse.column, mouse.row) {
+                    if self.is_on_scrollbar(mouse.column, mouse.row) {
+                        // Never fall through to row selection on the bar.
+                        self.forward_to_scrollbar(event);
+                        // A thumb press starts a drag that must keep receiving
+                        // events after the pointer leaves the bar.
+                        if self.scrollbar.is_dragging() {
+                            self.base.set_state(self.base.state() | SF_DRAGGING);
+                        }
+                    } else if self.is_inside(mouse.column, mouse.row) {
                         let bounds = self.base_bounds();
-                        let rel_row = (mouse.row - bounds.y) as usize;
+                        let rel_row = usize::from(mouse.row - bounds.y);
                         let index = self.scroll + rel_row;
                         if index < self.items.len() {
                             self.selected = index;
                         }
+                        self.base.mark_dirty();
                         event.clear();
+                    }
+                }
+                MouseEventKind::Drag(MouseButton::Left) | MouseEventKind::Up(MouseButton::Left) => {
+                    let dragging = self.base.state() & SF_DRAGGING != 0;
+                    if self.is_on_scrollbar(mouse.column, mouse.row) || dragging {
+                        self.forward_to_scrollbar(event);
+                    }
+                    if matches!(mouse.kind, MouseEventKind::Up(_)) {
+                        self.base.set_state(self.base.state() & !SF_DRAGGING);
                     }
                 }
                 MouseEventKind::ScrollUp => {
@@ -472,6 +536,9 @@ impl View for ListBox {
             },
             _ => {}
         }
+
+        // Keyboard and wheel movement change the window; keep the bar in sync.
+        self.sync_scrollbar();
     }
 
     fn can_focus(&self) -> bool {
@@ -483,11 +550,24 @@ impl View for ListBox {
     }
 
     fn set_state(&mut self, state: u16) {
+        let changed = self.base.state() != state;
         self.base.set_state(state);
+        self.scrollbar.set_active(state & SF_FOCUSED != 0);
+        if changed {
+            self.base.mark_dirty();
+        }
     }
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -961,15 +1041,6 @@ mod tests {
     }
 
     #[test]
-    fn test_listbox_thumb_position() {
-        let list = ListBox::new(Rect::new(0, 0, 20, 5)) // visible 5, track = 3 (5-2)
-            .with_items(sample_items()); // 7 items, range = 2 (7-5)
-
-        // scroll=0: 0 * 3 / 2 = 0
-        assert_eq!(list.thumb_position(), 0);
-    }
-
-    #[test]
     fn test_listbox_set_items_updates_list() {
         let mut list =
             ListBox::new(Rect::new(0, 0, 20, 10)).with_items(vec!["A".into(), "B".into()]);
@@ -1122,5 +1193,261 @@ mod tests {
         list.push_item("New Item".to_string());
         assert_eq!(list.items().len(), 8);
         assert_eq!(list.items()[7], "New Item");
+    }
+
+    fn overflowing_list(height: u16) -> ListBox {
+        let items: Vec<String> = (0..15).map(|i| format!("Item {i:02}")).collect();
+        ListBox::new(Rect::new(0, 0, 10, height)).with_items(items)
+    }
+
+    fn mouse_down(col: u16, row: u16) -> Event {
+        Event::mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    }
+
+    fn mouse_drag(col: u16, row: u16) -> Event {
+        Event::mouse(MouseEvent {
+            kind: MouseEventKind::Drag(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    }
+
+    fn mouse_up(col: u16, row: u16) -> Event {
+        Event::mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: col,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    }
+
+    fn mouse_moved(col: u16, row: u16) -> Event {
+        Event::mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: col,
+            row,
+            modifiers: KeyModifiers::empty(),
+        })
+    }
+
+    #[test]
+    fn test_listbox_scrollbar_down_arrow_steps_scroll() {
+        let mut list = overflowing_list(5);
+        list.set_selected(4);
+        assert_eq!(list.scroll(), 0);
+
+        // Down arrow is the last row of the bar in the last column.
+        let mut event = mouse_down(9, 4);
+        list.handle_event(&mut event);
+
+        assert!(event.is_cleared());
+        // The shared bar moves the scroll window; the selection is still visible.
+        assert_eq!(list.scroll(), 1);
+        assert_eq!(list.selected(), 4);
+    }
+
+    #[test]
+    fn test_listbox_scrollbar_track_click_pages() {
+        let mut list = overflowing_list(5);
+
+        // Row 2 is the track below the thumb at scroll 0 -> one page down.
+        let mut event = mouse_down(9, 2);
+        list.handle_event(&mut event);
+
+        assert!(event.is_cleared());
+        assert_eq!(list.scroll(), 5);
+    }
+
+    #[test]
+    fn test_listbox_click_outside_scrollbar_selects_item() {
+        let mut list = overflowing_list(5);
+        list.set_selected(0);
+
+        let mut event = mouse_down(3, 2);
+        list.handle_event(&mut event);
+
+        assert!(event.is_cleared());
+        assert_eq!(list.selected(), 2);
+    }
+
+    #[test]
+    fn test_listbox_scrollbar_hover_changes_state() {
+        let mut list = overflowing_list(5);
+        list.set_state(list.state() | SF_FOCUSED);
+        list.base.mark_clean();
+
+        // Row 1 holds the thumb at scroll 0.
+        let mut hover = mouse_moved(9, 1);
+        list.handle_event(&mut hover);
+        assert!(list.base.is_dirty(), "hover must request a repaint");
+
+        let mut hovered_buf = Buffer::empty(Rect::new(0, 0, 10, 5));
+        list.draw(
+            &mut crate::canvas::CellCanvas::new(&mut hovered_buf),
+            Rect::new(0, 0, 10, 5),
+        );
+        let hovered_style = hovered_buf[(9, 1)].style();
+
+        let mut away = mouse_moved(0, 0);
+        list.handle_event(&mut away);
+
+        let mut idle_buf = Buffer::empty(Rect::new(0, 0, 10, 5));
+        list.draw(
+            &mut crate::canvas::CellCanvas::new(&mut idle_buf),
+            Rect::new(0, 0, 10, 5),
+        );
+        let idle_style = idle_buf[(9, 1)].style();
+
+        assert_ne!(
+            hovered_style, idle_style,
+            "hovering the bar must change its rendered style"
+        );
+    }
+
+    #[test]
+    fn test_listbox_scrollbar_hidden_in_one_column_list() {
+        let items: Vec<String> = (0..5).map(|i| format!("Item {i}")).collect();
+        let mut list = ListBox::new(Rect::new(0, 0, 1, 2)).with_items(items);
+
+        // Even though the items overflow, the only column is content, not a bar.
+        assert!(!list.needs_scrollbar());
+
+        let mut buf = Buffer::empty(Rect::new(0, 0, 1, 2));
+        list.draw(
+            &mut crate::canvas::CellCanvas::new(&mut buf),
+            Rect::new(0, 0, 1, 2),
+        );
+
+        let mut hover = mouse_moved(0, 0);
+        list.handle_event(&mut hover);
+    }
+
+    #[test]
+    fn test_listbox_scrollbar_thumb_drag_scrolls() {
+        let mut list = overflowing_list(5); // Thumb sits at row 1 at scroll 0.
+
+        let mut press = mouse_down(9, 1);
+        list.handle_event(&mut press);
+
+        // Drag down two rows (row 1 -> row 3).
+        let mut drag = mouse_drag(9, 3);
+        list.handle_event(&mut drag);
+
+        assert!(drag.is_cleared());
+        assert!(list.scroll() > 0, "dragging the thumb must move the window");
+    }
+
+    #[test]
+    fn test_listbox_scrollbar_thumb_drag_captures_outside() {
+        let mut list = overflowing_list(5); // Thumb sits at row 1 at scroll 0.
+
+        let mut press = mouse_down(9, 1);
+        list.handle_event(&mut press);
+        assert!(
+            list.scrollbar.is_dragging(),
+            "a thumb press must start a drag"
+        );
+        assert_ne!(
+            list.state() & SF_DRAGGING,
+            0,
+            "a thumb press must capture the pointer"
+        );
+
+        // Drag far below the list bounds; the bar must keep receiving events.
+        let mut drag = mouse_drag(9, 12);
+        list.handle_event(&mut drag);
+
+        assert_ne!(
+            list.state() & SF_DRAGGING,
+            0,
+            "an outside drag must keep the capture"
+        );
+        assert_eq!(
+            list.scroll(),
+            list.items().len() - 5,
+            "an outside drag must reach the end of the list"
+        );
+
+        let scroll_after_drag = list.scroll();
+        let mut up = mouse_up(9, 12);
+        list.handle_event(&mut up);
+
+        assert_eq!(
+            list.scroll(),
+            scroll_after_drag,
+            "the release must not move the window"
+        );
+        assert_eq!(
+            list.state() & SF_DRAGGING,
+            0,
+            "the release must clear the drag state"
+        );
+        assert!(up.is_cleared(), "the captured release must be consumed");
+        assert!(
+            !list.scrollbar.is_dragging(),
+            "the thumb drag must end on release"
+        );
+    }
+
+    #[test]
+    fn test_listbox_focus_sets_scrollbar_active() {
+        let mut list = overflowing_list(5);
+        assert!(!list.scrollbar.is_active());
+
+        list.set_state(list.state() | SF_FOCUSED);
+        assert!(list.scrollbar.is_active());
+
+        list.set_state(list.state() & !SF_FOCUSED);
+        assert!(!list.scrollbar.is_active());
+    }
+
+    #[test]
+    fn test_listbox_embedded_scrollbar_active_when_window_focuses() {
+        crate::theme::set(crate::theme::Theme::turbo_vision());
+        let mut win = crate::window::Window::new(Rect::new(0, 0, 30, 12), "Test");
+        let interior = win.frame().interior_area();
+        let id = win.add(Box::new(overflowing_list(interior.height)));
+
+        win.set_state(win.state() | SF_FOCUSED);
+        let list = win
+            .interior()
+            .child_by_id(id)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListBox>()
+            .unwrap();
+        assert!(
+            list.scrollbar.is_active(),
+            "embedded scrollbar must be active while the window is focused"
+        );
+
+        win.set_state(win.state() & !SF_FOCUSED);
+        let list = win
+            .interior()
+            .child_by_id(id)
+            .unwrap()
+            .as_any()
+            .downcast_ref::<ListBox>()
+            .unwrap();
+        assert!(
+            !list.scrollbar.is_active(),
+            "embedded scrollbar must be inactive after the window loses focus"
+        );
+    }
+
+    #[test]
+    fn test_listbox_resize_resyncs_scrollbar_bounds() {
+        let mut list = overflowing_list(5);
+
+        list.set_bounds(Rect::new(5, 2, 20, 8));
+
+        // Rightmost column, full height of the new bounds.
+        assert_eq!(list.scrollbar.bounds(), Rect::new(24, 2, 1, 8));
     }
 }

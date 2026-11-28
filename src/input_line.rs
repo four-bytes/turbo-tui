@@ -16,7 +16,7 @@
 use crate::canvas::Canvas;
 use crate::core::{Position, Rect};
 use crate::theme;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
 use crossterm::event::{KeyCode, MouseEventKind};
 use std::any::Any;
 
@@ -68,6 +68,15 @@ impl InputLine {
             cursor: 0,
             max_len: 256,
         }
+    }
+
+    /// Set the grow mode used when the owning container is resized.
+    ///
+    /// Input lines default to [`GrowMode::NONE`] and keep their size.
+    #[must_use]
+    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+        self.base.set_grow_mode(mode);
+        self
     }
 
     /// Set the maximum length (in bytes) for this input line.
@@ -327,6 +336,14 @@ impl View for InputLine {
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

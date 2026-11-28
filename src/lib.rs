@@ -100,9 +100,10 @@ pub mod prelude {
     pub use crate::terminal::{Terminal, TestTerminal};
     pub use crate::theme::{self, ButtonSide};
     pub use crate::view::{
-        Event, EventKind, OwnerType, View, ViewBase, ViewId, OF_DROP_TARGET, OF_POST_PROCESS,
-        OF_PRE_PROCESS, OF_SELECTABLE, OF_TILEABLE, OF_TOP_SELECT, SF_ACTIVE, SF_DISABLED,
-        SF_DRAGGING, SF_FOCUSED, SF_MINIMIZED, SF_MODAL, SF_RESIZING, SF_SHADOW, SF_VISIBLE,
+        Event, EventKind, GrowMode, OwnerType, View, ViewBase, ViewId, OF_DROP_TARGET,
+        OF_POST_PROCESS, OF_PRE_PROCESS, OF_SELECTABLE, OF_TILEABLE, OF_TOP_SELECT, SF_ACTIVE,
+        SF_DISABLED, SF_DRAGGING, SF_FOCUSED, SF_MINIMIZED, SF_MODAL, SF_RESIZING, SF_SHADOW,
+        SF_VISIBLE,
     };
     pub use crate::window::Window;
 }

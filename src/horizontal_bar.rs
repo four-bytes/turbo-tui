@@ -20,7 +20,7 @@ use std::any::Any;
 use crate::command::{CommandId, CM_DROPDOWN_CLOSED, CM_OPEN_DROPDOWN};
 use crate::menu_bar::MenuItem;
 use crate::theme;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId, OF_PRE_PROCESS};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_PRE_PROCESS};
 
 // Re-export DropDirection from overlay so users of horizontal_bar can access it.
 pub use crate::overlay::DropDirection;
@@ -768,6 +768,14 @@ impl View for HorizontalBar {
 
     fn can_focus(&self) -> bool {
         true
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

@@ -44,7 +44,7 @@ use turbo_tui::{
     status_bar::{KB_ALT_X, KB_F10, KB_F2},
     syntax::RustHighlighter,
     theme,
-    view::OF_DROP_TARGET,
+    view::{GrowMode, OF_DROP_TARGET},
     window::Window,
 };
 
@@ -385,7 +385,10 @@ fn add_demo_windows(app: &mut Application) {
     let mut win5 = Window::new(Rect::new(35, 10, 22, 12), "ListBox Demo").with_min_size(18, 6);
     let list_label = StaticText::new(Rect::new(1, 0, 18, 1), "Fruits:");
     win5.add(Box::new(list_label));
-    let list_box = ListBox::new(Rect::new(1, 1, 18, 8))
+    let list_box = ListBox::new(Rect::new(1, 1, 18, 9))
+        // Fill the interior height so the visible viewport tracks a resized
+        // window; keep the width fixed so the scrollbar stays in its column.
+        .with_grow_mode(GrowMode::GROW_HI_Y)
         .with_items(list_items)
         .with_selected(0);
     win5.add(Box::new(list_box));
@@ -489,9 +492,9 @@ fn add_editor_window(app: &mut Application) {
     // Window 7: Editor — text editor with Rust syntax highlighting
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let demo_path = manifest_dir.join("examples").join("demo.rs");
-    let mut editor = Editor::new(Rect::new(0, 0, 55, 16))
+    let mut editor = Editor::new(Rect::new(0, 0, 56, 16))
         .with_file(demo_path.to_str().unwrap_or(""))
-        .unwrap_or_else(|_| Editor::new(Rect::new(0, 0, 55, 16)));
+        .unwrap_or_else(|_| Editor::new(Rect::new(0, 0, 56, 16)));
     editor.set_highlighter(Box::new(RustHighlighter));
 
     let mut win7 = Window::new(Rect::new(1, 5, 58, 18), "Editor — demo.rs")

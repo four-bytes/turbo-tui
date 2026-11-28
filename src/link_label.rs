@@ -24,7 +24,7 @@
 use crate::canvas::Canvas;
 use crate::core::{Link, Rect};
 use crate::theme;
-use crate::view::{Event, EventKind, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_FOCUSED};
 use crossterm::event::{KeyCode, KeyModifiers, MouseButton, MouseEventKind};
 use std::any::Any;
 
@@ -73,6 +73,15 @@ impl LinkLabel {
             visited: false,
             activate_modifier: KeyModifiers::NONE,
         }
+    }
+
+    /// Set the grow mode used when the owning container is resized.
+    ///
+    /// Link labels default to [`GrowMode::NONE`] and keep their size.
+    #[must_use]
+    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+        self.base.set_grow_mode(mode);
+        self
     }
 
     /// Sets the modifier required to activate the link with a click.
@@ -211,6 +220,14 @@ impl View for LinkLabel {
 
     fn options(&self) -> u16 {
         self.base.options()
+    }
+
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
     }
 
     fn as_any(&self) -> &dyn Any {

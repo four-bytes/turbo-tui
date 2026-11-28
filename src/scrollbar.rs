@@ -12,7 +12,7 @@ use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use std::any::Any;
 
 use crate::command::CM_SCROLL_CHANGED;
-use crate::view::{Event, EventKind, View, ViewBase};
+use crate::view::{Event, EventKind, GrowMode, View, ViewBase};
 
 // Keep `turbo_tui::scrollbar::Orientation` working; the enum now lives on the
 // neutral canvas layer.
@@ -221,6 +221,15 @@ impl ScrollBar {
         self.active
     }
 
+    /// Whether the thumb is currently being dragged.
+    ///
+    /// Owners use this to keep forwarding `Drag`/`Up` events after the pointer
+    /// leaves the scrollbar while a thumb drag is in progress.
+    #[must_use]
+    pub fn is_dragging(&self) -> bool {
+        self.dragging_thumb
+    }
+
     /// Set the active state (affects rendering style: active vs inactive).
     pub fn set_active(&mut self, active: bool) {
         if self.active != active {
@@ -306,24 +315,24 @@ impl ScrollBar {
         let bounds = self.base.bounds();
         let range = (self.max_val - self.min_val).max(1);
 
-        match self.orientation {
-            Orientation::Vertical => {
-                let track_size = i32::from(bounds.height.saturating_sub(2));
-                if track_size > 0 {
-                    let pos_i32 = i32::try_from(position).unwrap_or(i32::MAX);
-                    let new_value = self.min_val + (pos_i32 * range) / track_size;
-                    self.set_value(new_value);
-                }
-            }
-            Orientation::Horizontal => {
-                let track_size = i32::from(bounds.width.saturating_sub(2));
-                if track_size > 0 {
-                    let pos_i32 = i32::try_from(position).unwrap_or(i32::MAX);
-                    let new_value = self.min_val + (pos_i32 * range) / track_size;
-                    self.set_value(new_value);
-                }
-            }
+        let track_size = match self.orientation {
+            Orientation::Vertical => i32::from(bounds.height.saturating_sub(2)),
+            Orientation::Horizontal => i32::from(bounds.width.saturating_sub(2)),
+        };
+
+        if track_size <= 0 {
+            return;
         }
+
+        // A pointer beyond the last track cell means "scroll to the end".
+        // Clamping before scaling keeps the multiply inside i64 range even for
+        // mouse coordinates up to u16::MAX (the drag may leave the bar).
+        let track_size_usize = usize::try_from(track_size).unwrap_or(usize::MAX);
+        let clamped = position.min(track_size_usize);
+        let pos_i64 = i64::try_from(clamped).unwrap_or(i64::MAX);
+        let offset =
+            i32::try_from((pos_i64 * i64::from(range)) / i64::from(track_size)).unwrap_or(range);
+        self.set_value(self.min_val.saturating_add(offset));
     }
 
     /// Handle mouse event.
@@ -339,9 +348,25 @@ impl ScrollBar {
             || row < bounds.y
             || row >= bounds.y + bounds.height
         {
-            // Click outside - stop dragging if active
-            if self.dragging_thumb && matches!(mouse.kind, MouseEventKind::Up(_)) {
-                self.dragging_thumb = false;
+            // Capture an in-progress thumb drag even after the pointer leaves
+            // the bar, so the value still follows the mouse.
+            if self.dragging_thumb {
+                match mouse.kind {
+                    MouseEventKind::Drag(MouseButton::Left) => {
+                        self.handle_mouse_drag(
+                            col.saturating_sub(bounds.x),
+                            row.saturating_sub(bounds.y),
+                            event,
+                        );
+                        return;
+                    }
+                    MouseEventKind::Up(MouseButton::Left) => {
+                        self.dragging_thumb = false;
+                        event.handled = true;
+                        return;
+                    }
+                    _ => {}
+                }
             }
             // Clear hover when mouse leaves
             if self.hovered != ScrollBarHover::None {
@@ -579,6 +604,14 @@ impl View for ScrollBar {
         self.base.set_state(state);
     }
 
+    fn grow_mode(&self) -> GrowMode {
+        self.base.grow_mode()
+    }
+
+    fn set_grow_mode(&mut self, mode: GrowMode) {
+        self.base.set_grow_mode(mode);
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
@@ -597,6 +630,16 @@ mod tests {
     use super::*;
     use crate::cell_skin::{H_LEFT, H_RIGHT, V_DOWN, V_UP};
     use crate::core::Buffer;
+    use crossterm::event::KeyModifiers;
+
+    fn mouse_at(col: u16, row: u16, kind: MouseEventKind) -> Event {
+        Event::mouse(MouseEvent {
+            kind,
+            column: col,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    }
 
     #[test]
     fn test_scrollbar_vertical_new() {
@@ -766,5 +809,26 @@ mod tests {
         scrollbar.set_value(50);
         let pos = scrollbar.thumb_position();
         assert_eq!(pos, 4);
+    }
+
+    #[test]
+    fn test_scrollbar_drag_far_outside_clamps_to_max() {
+        let mut scrollbar = ScrollBar::vertical(Rect::new(0, 0, 1, 10));
+        scrollbar.set_params(0, 0, 100, 10, 1);
+
+        // Press the thumb at rel row 1 (track position 0) to start the drag.
+        let mut down = mouse_at(0, 1, MouseEventKind::Down(MouseButton::Left));
+        scrollbar.handle_event(&mut down);
+        assert!(scrollbar.is_dragging());
+
+        // Drag far below the bar: must not overflow and must clamp to max.
+        let mut far = mouse_at(0, 60_000, MouseEventKind::Drag(MouseButton::Left));
+        scrollbar.handle_event(&mut far);
+        assert_eq!(scrollbar.value(), 100);
+
+        // The release far outside bounds must end the drag.
+        let mut up = mouse_at(0, 60_000, MouseEventKind::Up(MouseButton::Left));
+        scrollbar.handle_event(&mut up);
+        assert!(!scrollbar.is_dragging());
     }
 }

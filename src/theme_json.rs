@@ -190,6 +190,26 @@ impl StyleValue {
             underline: style.add_modifier.contains(Modifier::UNDERLINED),
         }
     }
+
+    /// Derive a visibly distinct hover pen from an idle scrollbar pen.
+    ///
+    /// Foreground and background are swapped, which preserves the contrast
+    /// ratio. A pen whose foreground and background resolve to the same colour
+    /// cannot be inverted, so it falls back to white on black.
+    fn hover_pen(&self) -> Self {
+        let mut hover = Self {
+            fg: self.bg.clone(),
+            bg: self.fg.clone(),
+            bold: self.bold,
+            underline: self.underline,
+        };
+        let indistinguishable = hover.fg == hover.bg || hover.fg.to_color() == hover.bg.to_color();
+        if indistinguishable {
+            hover.fg = ColorValue::Named("White".to_owned());
+            hover.bg = ColorValue::Named("Black".to_owned());
+        }
+        hover
+    }
 }
 
 impl Default for StyleValue {
@@ -514,7 +534,7 @@ pub struct ButtonSection {
 }
 
 /// Scrollbar styles.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct ScrollbarSection {
     /// Track (empty area).
     pub track: StyleValue,
@@ -523,21 +543,69 @@ pub struct ScrollbarSection {
     /// Arrow buttons.
     pub arrows: StyleValue,
     /// Thumb hover style.
+    ///
+    /// When omitted in JSON it is derived from `thumb` (inverted colours).
     pub thumb_hover: StyleValue,
     /// Arrow buttons hover style.
+    ///
+    /// When omitted in JSON it is derived from `arrows` (inverted colours).
     pub arrows_hover: StyleValue,
     /// Track hover style.
-    #[serde(default = "default_scrollbar_track_hover")]
+    ///
+    /// When omitted in JSON it is derived from `track` (inverted colours).
     pub track_hover: StyleValue,
     /// Track inactive style (when window not focused).
-    #[serde(default = "default_scrollbar_track_inactive")]
     pub track_inactive: StyleValue,
     /// Thumb inactive style.
-    #[serde(default = "default_scrollbar_thumb_inactive")]
     pub thumb_inactive: StyleValue,
     /// Arrow buttons inactive style.
-    #[serde(default = "default_scrollbar_arrows_inactive")]
     pub arrows_inactive: StyleValue,
+}
+
+/// Wire form of [`ScrollbarSection`] with optional hover pens.
+///
+/// Missing hover pens are derived from the matching idle pen after
+/// deserialization, so a theme can omit them and still gets a visible hover.
+#[derive(Deserialize)]
+struct ScrollbarSectionWire {
+    track: StyleValue,
+    thumb: StyleValue,
+    arrows: StyleValue,
+    #[serde(default)]
+    thumb_hover: Option<StyleValue>,
+    #[serde(default)]
+    arrows_hover: Option<StyleValue>,
+    #[serde(default)]
+    track_hover: Option<StyleValue>,
+    #[serde(default = "default_scrollbar_track_inactive")]
+    track_inactive: StyleValue,
+    #[serde(default = "default_scrollbar_thumb_inactive")]
+    thumb_inactive: StyleValue,
+    #[serde(default = "default_scrollbar_arrows_inactive")]
+    arrows_inactive: StyleValue,
+}
+
+impl<'de> Deserialize<'de> for ScrollbarSection {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ScrollbarSectionWire::deserialize(deserializer)?;
+        let track_hover = wire.track_hover.unwrap_or_else(|| wire.track.hover_pen());
+        let thumb_hover = wire.thumb_hover.unwrap_or_else(|| wire.thumb.hover_pen());
+        let arrows_hover = wire.arrows_hover.unwrap_or_else(|| wire.arrows.hover_pen());
+        Ok(Self {
+            track: wire.track,
+            thumb: wire.thumb,
+            arrows: wire.arrows,
+            thumb_hover,
+            arrows_hover,
+            track_hover,
+            track_inactive: wire.track_inactive,
+            thumb_inactive: wire.thumb_inactive,
+            arrows_inactive: wire.arrows_inactive,
+        })
+    }
 }
 
 /// Input line styles (single-line text input).
@@ -615,10 +683,6 @@ impl Default for ListBoxSection {
             selected: StyleValue::from_style(Style::default().fg(Color::Black).bg(Color::Green)),
         }
     }
-}
-
-fn default_scrollbar_track_hover() -> StyleValue {
-    StyleValue::from_style(Style::default().fg(Color::White).bg(Color::Cyan))
 }
 
 fn default_scrollbar_track_inactive() -> StyleValue {
@@ -1403,6 +1467,106 @@ mod tests {
             loaded >= 1,
             "Expected at least 1 theme file, found {loaded}"
         );
+    }
+
+    #[test]
+    fn test_all_shipped_themes_have_distinct_scrollbar_hover_pens() {
+        let themes_dir = std::path::Path::new("themes");
+        if !themes_dir.exists() {
+            // Skip in CI environments where themes/ may not exist
+            return;
+        }
+
+        let mut checked_files = 0;
+        let mut failures = Vec::new();
+        for entry in std::fs::read_dir(themes_dir)
+            .expect("Should read themes dir")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+                continue;
+            }
+            checked_files += 1;
+            let file = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("?")
+                .to_owned();
+            let theme = ThemeData::load_from_file(&path)
+                .unwrap_or_else(|e| panic!("Failed to load {file}: {e}"))
+                .to_theme();
+
+            let pens = [
+                ("track", theme.scrollbar_track, theme.scrollbar_track_hover),
+                ("thumb", theme.scrollbar_thumb, theme.scrollbar_thumb_hover),
+                (
+                    "arrows",
+                    theme.scrollbar_arrows,
+                    theme.scrollbar_arrows_hover,
+                ),
+            ];
+            for (name, normal, hover) in pens {
+                if normal == hover {
+                    failures.push(format!(
+                        "{file}: scrollbar {name} hover pen equals its normal pen"
+                    ));
+                }
+            }
+        }
+
+        assert!(
+            checked_files >= 7,
+            "Expected at least 7 shipped themes, inspected {checked_files}"
+        );
+        assert!(
+            failures.is_empty(),
+            "Shipped themes without a distinct scrollbar hover pen: {}",
+            failures.join(", ")
+        );
+    }
+
+    #[test]
+    fn test_omitted_scrollbar_hover_pens_are_derived() {
+        let path = std::path::Path::new("themes/turbo-vision.json");
+        if !path.exists() {
+            // Skip in CI environments where themes/ may not exist
+            return;
+        }
+        let data = ThemeData::load_from_file(path)
+            .unwrap_or_else(|e| panic!("Failed to load turbo-vision.json: {e}"));
+
+        // Simulate a theme file that predates the scrollbar hover pens.
+        let mut value = serde_json::to_value(&data).expect("Should serialize");
+        let scrollbar = value
+            .get_mut("scrollbar")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("theme has a scrollbar object");
+        scrollbar.remove("track_hover");
+        scrollbar.remove("thumb_hover");
+        scrollbar.remove("arrows_hover");
+
+        let legacy: ThemeData = serde_json::from_value(value).expect("Should deserialize");
+        let theme = legacy.to_theme();
+
+        assert_ne!(
+            theme.scrollbar_track, theme.scrollbar_track_hover,
+            "derived track hover must differ from the normal track"
+        );
+        assert_ne!(
+            theme.scrollbar_thumb, theme.scrollbar_thumb_hover,
+            "derived thumb hover must differ from the normal thumb"
+        );
+        assert_ne!(
+            theme.scrollbar_arrows, theme.scrollbar_arrows_hover,
+            "derived arrows hover must differ from the normal arrows"
+        );
+
+        // The derived pen is the idle pen with foreground and background swapped.
+        assert_eq!(theme.scrollbar_track_hover.fg, theme.scrollbar_track.bg);
+        assert_eq!(theme.scrollbar_track_hover.bg, theme.scrollbar_track.fg);
+        assert_eq!(theme.scrollbar_thumb_hover.fg, theme.scrollbar_thumb.bg);
+        assert_eq!(theme.scrollbar_arrows_hover.fg, theme.scrollbar_arrows.bg);
     }
 
     /// Map a core `Color` to its sRGB channel triple for WCAG luminance math.

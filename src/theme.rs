@@ -441,9 +441,11 @@ impl Theme {
                 .fg(Color::White)
                 .bg(Color::Green)
                 .add_modifier(Modifier::BOLD),
-            scrollbar_track_hover: Style::default().fg(Color::White).bg(Color::Cyan),
-            scrollbar_thumb_hover: Style::default().fg(Color::White).bg(Color::Cyan),
-            scrollbar_arrows_hover: Style::default().fg(Color::White).bg(Color::Cyan),
+            // Hover: reverse video (Cyan on Blue) makes every scrollbar part
+            // visibly change without leaving the CGA palette.
+            scrollbar_track_hover: Style::default().fg(Color::Cyan).bg(Color::Blue),
+            scrollbar_thumb_hover: Style::default().fg(Color::Cyan).bg(Color::Blue),
+            scrollbar_arrows_hover: Style::default().fg(Color::Cyan).bg(Color::Blue),
 
             // ── Title bar ──────────────────────────────────────────────
             title_bar_bg: None,
@@ -794,7 +796,9 @@ mod tests {
             ("scrollbar_track", t.scrollbar_track),
             ("scrollbar_track_hover", t.scrollbar_track_hover),
             ("scrollbar_thumb", t.scrollbar_thumb),
+            ("scrollbar_thumb_hover", t.scrollbar_thumb_hover),
             ("scrollbar_arrows", t.scrollbar_arrows),
+            ("scrollbar_arrows_hover", t.scrollbar_arrows_hover),
             ("scrollbar_track_inactive", t.scrollbar_track_inactive),
             ("scrollbar_thumb_inactive", t.scrollbar_thumb_inactive),
             ("scrollbar_arrows_inactive", t.scrollbar_arrows_inactive),
@@ -912,5 +916,21 @@ mod tests {
         // Inactive close button should have a background
         assert!(t.window_close_button_inactive.bg.is_some());
         assert!(t.window_resize_handle_inactive.bg.is_some());
+    }
+
+    #[test]
+    fn test_turbo_vision_scrollbar_hover_pens_are_distinct() {
+        let t = Theme::turbo_vision();
+        let pens = [
+            ("track", t.scrollbar_track, t.scrollbar_track_hover),
+            ("thumb", t.scrollbar_thumb, t.scrollbar_thumb_hover),
+            ("arrows", t.scrollbar_arrows, t.scrollbar_arrows_hover),
+        ];
+        for (name, normal, hover) in pens {
+            assert_ne!(
+                normal, hover,
+                "built-in Turbo Vision scrollbar {name} hover pen must differ from its normal pen"
+            );
+        }
     }
 }

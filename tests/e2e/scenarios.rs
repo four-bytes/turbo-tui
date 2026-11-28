@@ -1131,3 +1131,170 @@ fn scenario_9_listbox_scrollbar_hover_changes_attributes() {
 
     println!("scenario 9: track=({sb_col},{track_row}) before={before:?} after={after:?}");
 }
+
+// ---------------------------------------------------------------------------
+// 11 — scrollbar hover is per part: only the hovered arrow changes (#82)
+// ---------------------------------------------------------------------------
+
+const HOVER_SETTLE: Duration = Duration::from_millis(150);
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_11_scrollbar_arrow_hover_is_per_part() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+
+    // Tile once so the ListBox is fully visible; each theme pass only raises
+    // the window it inspects.
+    tile_windows(&harness);
+
+    // Workbench has clearly distinct hover pens, and the built-in/JSON Turbo
+    // Vision theme is the default look the bug was reported against.
+    for theme in ["Workbench", "Turbo Vision"] {
+        check_scrollbar_hover_for_theme(&harness, theme);
+    }
+}
+
+fn tile_windows(harness: &Harness) {
+    assert!(
+        harness.click_text("Window"),
+        "menu bar entry 'Window' not found"
+    );
+    assert!(
+        harness.wait_for_text("Tile", REACTION_TIMEOUT),
+        "Window dropdown did not open"
+    );
+    assert!(harness.click_text("Tile"), "menu item 'Tile' not found");
+    std::thread::sleep(Duration::from_millis(300));
+}
+
+fn check_scrollbar_hover_for_theme(harness: &Harness, theme: &str) {
+    assert!(
+        select_theme(harness, theme),
+        "could not select the {theme} theme"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+
+    check_frame_scrollbar_arrows(harness, theme);
+    check_listbox_scrollbar_arrows(harness, theme);
+
+    println!("scenario 11 ({theme}): only the hovered arrow changed");
+}
+
+fn check_frame_scrollbar_arrows(harness: &Harness, theme: &str) {
+    // Frame scrollbars of the Scroll Demo window (active while focused).
+    assert!(
+        harness.click_window_title("Scroll Demo"),
+        "Scroll Demo title not found"
+    );
+    std::thread::sleep(HOVER_SETTLE);
+    let grid = harness.capture();
+    let rect = grid
+        .window_rect("Scroll Demo")
+        .expect("Scroll Demo frame not found");
+
+    let neutral = (rect.x + 2, rect.y + 2);
+    let vertical = rect.right();
+    assert_only_arrow_changes(
+        harness,
+        &format!("{theme} Scroll Demo vertical start"),
+        (vertical, rect.y + 1),
+        neutral,
+    );
+    assert_only_arrow_changes(
+        harness,
+        &format!("{theme} Scroll Demo vertical end"),
+        (vertical, rect.bottom().saturating_sub(1)),
+        neutral,
+    );
+
+    let horizontal = rect.bottom();
+    assert_only_arrow_changes(
+        harness,
+        &format!("{theme} Scroll Demo horizontal start"),
+        (rect.x + 1, horizontal),
+        neutral,
+    );
+    assert_only_arrow_changes(
+        harness,
+        &format!("{theme} Scroll Demo horizontal end"),
+        (rect.right().saturating_sub(1), horizontal),
+        neutral,
+    );
+}
+
+fn check_listbox_scrollbar_arrows(harness: &Harness, theme: &str) {
+    let grid = harness.capture();
+    let (bx, by) = grid
+        .find_text("Apple")
+        .expect("ListBox first item not visible after Tile");
+    harness.click(bx + 2, by);
+    std::thread::sleep(HOVER_SETTLE);
+
+    // The scrollbar is the last ListBox column; locate its two arrow cells by
+    // their glyphs instead of assuming the resized list height.
+    let sb_col = bx + 17;
+    let grid = harness.capture();
+    let start = (by..grid.height)
+        .find(|&y| grid.cell(sb_col, y).is_some_and(|cell| cell.symbol == "▲"))
+        .map(|y| (sb_col, y))
+        .expect("ListBox scrollbar start arrow not found");
+    let end = (by..grid.height)
+        .rev()
+        .find(|&y| grid.cell(sb_col, y).is_some_and(|cell| cell.symbol == "▼"))
+        .map(|y| (sb_col, y))
+        .expect("ListBox scrollbar end arrow not found");
+
+    let neutral = (bx, by);
+    assert_only_arrow_changes(harness, &format!("{theme} ListBox start"), start, neutral);
+    assert_only_arrow_changes(harness, &format!("{theme} ListBox end"), end, neutral);
+}
+
+/// Hovers `arrow` with the pointer parked on `neutral` before and after, and
+/// asserts that the hover changed exactly that one cell.
+fn assert_only_arrow_changes(
+    harness: &Harness,
+    label: &str,
+    arrow: (u16, u16),
+    neutral: (u16, u16),
+) {
+    harness.mouse_move(neutral.0, neutral.1);
+    std::thread::sleep(HOVER_SETTLE);
+    let before = harness.capture();
+
+    harness.mouse_move(arrow.0, arrow.1);
+    std::thread::sleep(HOVER_SETTLE);
+    let after = harness.capture();
+
+    let changed = changed_cells(&before, &after);
+    assert_eq!(
+        changed,
+        vec![arrow],
+        "{label}: hovering {arrow:?} changed {changed:?}, expected only {arrow:?}"
+    );
+
+    let before_cell = before.cell(arrow.0, arrow.1).expect("arrow before hover");
+    let after_cell = after.cell(arrow.0, arrow.1).expect("arrow after hover");
+    assert!(
+        before_cell.fg != after_cell.fg || before_cell.bg != after_cell.bg,
+        "{label}: {arrow:?} changed only attributes, not fg/bg: \
+         before={before_cell:?} after={after_cell:?}"
+    );
+
+    // Park the pointer again so the next check starts from an idle bar.
+    harness.mouse_move(neutral.0, neutral.1);
+    std::thread::sleep(HOVER_SETTLE);
+}
+
+fn changed_cells(before: &Grid, after: &Grid) -> Vec<(u16, u16)> {
+    let mut changed = Vec::new();
+    for y in 0..before.height.min(after.height) {
+        for x in 0..before.width.min(after.width) {
+            if before.cell(x, y) != after.cell(x, y) {
+                changed.push((x, y));
+            }
+        }
+    }
+    changed
+}

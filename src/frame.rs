@@ -622,7 +622,7 @@ impl Frame {
     ///
     /// This should be called by Window when `MouseEventKind::Moved` is received
     /// within the window bounds. The scrollbars will update their hover state
-    /// (Arrow, Thumb, or None) based on the mouse position.
+    /// (Start, End, Track, Thumb or None) based on the mouse position.
     pub fn update_scrollbar_hover(&mut self, col: u16, row: u16) {
         let b = self.base.bounds();
 

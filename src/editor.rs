@@ -404,6 +404,10 @@ impl View for Editor {
         self.memo.scroll_position()
     }
 
+    fn is_self_scrolling(&self) -> bool {
+        true
+    }
+
     fn state(&self) -> u16 {
         self.base.state()
     }

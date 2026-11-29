@@ -637,6 +637,19 @@
 
   // ── Ops ─────────────────────────────────────────────────────────────────
   function drawOp(c, op, base) {
+    // A geometric op may carry the server-side clip rectangle. Painting past
+    // it is what made partly off-area windows (and their charts) bleed into
+    // neighbouring layers, so every op is clipped before it draws anything.
+    let clipped = false;
+    if (op.clip) {
+      const clip = rectFromBase(base, op.clip);
+      if (clip.w <= 0 || clip.h <= 0) return;
+      c.save();
+      c.beginPath();
+      c.rect(clip.x0, clip.y0, clip.w, clip.h);
+      c.clip();
+      clipped = true;
+    }
     switch (op.op) {
       case "text":
         drawTextOp(c, op, base, false);
@@ -672,6 +685,7 @@
         // Unknown ops are ignored so a newer host cannot break this client.
         break;
     }
+    if (clipped) c.restore();
   }
 
   function drawTextOp(c, op, base, isLink) {
@@ -1659,7 +1673,7 @@
     c.fillStyle = theme.desktopBg;
     c.fillRect(left, top, Math.max(1, right - left), Math.max(1, bottom - top));
 
-    for (const layer of state.layers.values()) {
+    for (const layer of orderedLayers()) {
       if (!layer || !Array.isArray(layer.ops)) continue;
       const base = layerBase(layer);
       for (const op of layer.ops) {
@@ -1673,6 +1687,23 @@
     }
   }
 
+  // Layers arrive in snapshot order, but windows are raised at runtime and
+  // their layer ids never change. Re-order the window layers by the
+  // authoritative WM `z` so a window dragged to the front is also painted in
+  // front; desktop, bars and overlays keep their original slots.
+  function orderedLayers() {
+    const list = Array.from(state.layers.values());
+    const zOf = new Map();
+    if (state.wm && Array.isArray(state.wm.windows)) {
+      for (const window of state.wm.windows) zOf.set(window.id, num(window.z));
+    }
+    if (zOf.size === 0) return list;
+    const windows = list.filter((layer) => zOf.has(layer.id));
+    if (windows.length < 2) return list;
+    windows.sort((a, b) => zOf.get(a.id) - zOf.get(b.id));
+    let next = 0;
+    return list.map((layer) => (zOf.has(layer.id) ? windows[next++] : layer));
+  }
   function compose() {
     const c = ctx;
     c.setTransform(1, 0, 0, 1, 0, 0);

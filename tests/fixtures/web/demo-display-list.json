@@ -2,7 +2,7 @@
   "cursor": null,
   "desktop": {
     "cols": 100,
-    "rows": 30
+    "rows": 32
   },
   "layers": [
     {
@@ -528,7 +528,146 @@
     },
     {
       "id": 3,
-      "ops": [],
+      "ops": [
+        {
+          "ch": " ",
+          "id": 16,
+          "op": "fill",
+          "rect": {
+            "height": 16,
+            "width": 800,
+            "x": 0,
+            "y": 0
+          },
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "gray"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "black"
+            }
+          }
+        },
+        {
+          "cell": {
+            "x": 0,
+            "y": 0
+          },
+          "id": 17,
+          "op": "text",
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "gray"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "black"
+            }
+          },
+          "text": " "
+        },
+        {
+          "cell": {
+            "x": 1,
+            "y": 0
+          },
+          "id": 18,
+          "op": "text",
+          "style": {
+            "attrs": [
+              "bold"
+            ],
+            "bg": {
+              "kind": "named",
+              "name": "gray"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "red"
+            }
+          },
+          "text": "F"
+        },
+        {
+          "cell": {
+            "x": 2,
+            "y": 0
+          },
+          "id": 19,
+          "op": "text",
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "gray"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "black"
+            }
+          },
+          "text": "i"
+        },
+        {
+          "cell": {
+            "x": 3,
+            "y": 0
+          },
+          "id": 20,
+          "op": "text",
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "gray"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "black"
+            }
+          },
+          "text": "l"
+        },
+        {
+          "cell": {
+            "x": 4,
+            "y": 0
+          },
+          "id": 21,
+          "op": "text",
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "gray"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "black"
+            }
+          },
+          "text": "e"
+        },
+        {
+          "cell": {
+            "x": 5,
+            "y": 0
+          },
+          "id": 22,
+          "op": "text",
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "gray"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "black"
+            }
+          },
+          "text": " "
+        }
+      ],
       "origin": {
         "cell": {
           "x": 0,
@@ -543,7 +682,29 @@
     },
     {
       "id": 4,
-      "ops": [],
+      "ops": [
+        {
+          "ch": " ",
+          "id": 23,
+          "op": "fill",
+          "rect": {
+            "height": 16,
+            "width": 800,
+            "x": 0,
+            "y": 0
+          },
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "gray"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "black"
+            }
+          }
+        }
+      ],
       "origin": {
         "cell": {
           "x": 0,

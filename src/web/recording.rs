@@ -341,9 +341,12 @@ impl Canvas for RecordingCanvas {
         let layout = self.layout_to_wire(&cell_layout);
         let id = Some(self.next_id());
         let pixel = self.pixel_rect(rect);
+        let visible = rect.intersection(clip);
+        let clip = (visible != rect).then(|| self.pixel_rect(visible));
         self.layer().ops.push(Op::Frame {
             id,
             rect: pixel,
+            clip,
             spec: FrameSpecWire::from(spec),
             layout,
         });
@@ -355,9 +358,12 @@ impl Canvas for RecordingCanvas {
         }
         let id = Some(self.next_id());
         let pixel = self.pixel_rect(rect);
+        let visible = rect.intersection(clip);
+        let clip = (visible != rect).then(|| self.pixel_rect(visible));
         self.layer().ops.push(Op::Bevel {
             id,
             rect: pixel,
+            clip,
             bevel: match bevel {
                 Bevel::Raised => BevelWire::Raised,
                 Bevel::Recessed => BevelWire::Recessed,
@@ -371,9 +377,12 @@ impl Canvas for RecordingCanvas {
         }
         let id = Some(self.next_id());
         let pixel = self.pixel_rect(rect);
+        let visible = rect.intersection(clip);
+        let clip = (visible != rect).then(|| self.pixel_rect(visible));
         self.layer().ops.push(Op::Gadget {
             id,
             rect: pixel,
+            clip,
             gadget: gadget.into(),
             state: state.into(),
         });
@@ -391,9 +400,12 @@ impl Canvas for RecordingCanvas {
         }
         let id = Some(self.next_id());
         let pixel = self.pixel_rect(rect);
+        let visible = rect.intersection(clip);
+        let clip = (visible != rect).then(|| self.pixel_rect(visible));
         self.layer().ops.push(Op::Scrollbar {
             id,
             rect: pixel,
+            clip,
             orientation: match orientation {
                 Orientation::Vertical => OrientationWire::Vertical,
                 Orientation::Horizontal => OrientationWire::Horizontal,
@@ -408,9 +420,12 @@ impl Canvas for RecordingCanvas {
         }
         let id = Some(self.next_id());
         let pixel = self.pixel_rect(rect);
+        let visible = rect.intersection(clip);
+        let clip = (visible != rect).then(|| self.pixel_rect(visible));
         self.layer().ops.push(Op::Chart {
             id,
             rect: pixel,
+            clip,
             spec: ChartData::from(spec),
         });
     }
@@ -421,9 +436,12 @@ impl Canvas for RecordingCanvas {
         }
         let id = Some(self.next_id());
         let pixel = self.pixel_rect(rect);
+        let visible = rect.intersection(clip);
+        let clip = (visible != rect).then(|| self.pixel_rect(visible));
         self.layer().ops.push(Op::Gauge {
             id,
             rect: pixel,
+            clip,
             spec: GaugeData::from(spec),
         });
     }
@@ -564,5 +582,32 @@ mod tests {
     fn test_requires_full_frame() {
         assert!(canvas().requires_full_frame());
         assert!(canvas().supports_subcell());
+    }
+
+    #[test]
+    fn test_shape_ops_carry_the_clip_rect() {
+        let mut canvas = canvas();
+        canvas.begin_layer(
+            ViewId::new(),
+            LayerOrigin::new(Position::new(10, 4), PixelOffset::ZERO),
+        );
+        let spec = crate::data::ChartSpec::line();
+        // 40×10 cells at (12,5), clipped to a 20×8 window at (10,4): the wire
+        // op must keep the full rect for geometry and the clipped rect for
+        // drawing, otherwise the browser paints past the window.
+        canvas.draw_chart(Rect::new(12, 5, 40, 10), &spec, Rect::new(10, 4, 20, 8));
+        canvas.end_layer();
+        let frame = canvas.finish(WmState::default(), None);
+        match &frame.layers[0].ops[0] {
+            Op::Chart {
+                rect,
+                clip: Some(clip),
+                ..
+            } => {
+                assert!(clip.width < rect.width, "clip must narrow the chart");
+                assert!(clip.height < rect.height, "clip must shorten the chart");
+            }
+            other => panic!("expected a clipped chart, got {other:?}"),
+        }
     }
 }

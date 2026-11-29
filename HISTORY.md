@@ -26,6 +26,17 @@
 - `GadgetState` is now exactly `Normal`/`Hover`/`Pressed`, aligned 1:1 with `foursix-look`; window focus and drag moved onto `FrameSpec.active`/`FrameSpec.dragging` and the cell look folds them back into the inactive and drag-time pens. `FrameSpec` gained `scrollbars: FrameScrollbars`. Cell output stays byte-identical and no dependency on the private look crate was added (Issue #51)
 
 ### Fixed
+- Web UI rendering (#92): the recording surface is the full screen instead of the desktop area, so the
+  menu bar and status bar contribute layers and the announced desktop size includes their rows (the old
+  surface ended above the status row, so `Application::draw`'s full-frame clip dropped both bars and the
+  client letterboxed a grid two rows short); geometric ops (frame, bevel, gadget, scrollbar, chart, gauge)
+  now carry the server-side clip rectangle and the browser clips every op to it, so a window or chart
+  partly off the desktop no longer overdraws neighbouring layers; the client composites window layers in
+  the authoritative `wm.z` order, so a window raised by a drag is painted in front instead of behind the
+  other window's title and frame. Adds `web::reference::render_frame` (headless decoder through the same
+  cell skin) and `tests/web_render.rs` golden tests comparing the demo display list with the terminal
+  buffer cell for cell (initial scene, after a real drag, after a resize, chart window partly off-area)
+  (Issue #92)
 - Data widgets (#44) now render their labels and units: gauge text like `MEM 62% (5.1/8 GB)`, chart titles plus x/y units, and a sparkline header with the current value; the demo keeps a rolling 60 s window (Issue #44)
 - Data widget layout fixes (#44): charts grow on both axes and gauges only in width, the demo anchors the sparkline to the bottom, the multi-row bar gauge fills left to right per row instead of painting one partial block across the whole track, and the top y-axis label no longer disappears into the gutter; an opt-in tmux scenario resizes the window and asserts the chart widens (Issue #44)
 - Data widgets (#44) fill their whole area with the theme window background before drawing (charts, sparklines and gauges no longer show black cells on partial data repaints), and a JSON theme that omits the chart or memo/editor pens now derives them from its window interior, selection and accent colours instead of the Turbo Vision palette — Modern-style themes get matching editor and chart backgrounds (Issue #44)

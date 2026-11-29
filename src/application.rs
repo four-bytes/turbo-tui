@@ -334,6 +334,42 @@ impl Application {
         });
     }
 
+    /// Invalidate the rectangles of views that were marked dirty by a deferred
+    /// data update.
+    ///
+    /// Walks every window's interior children, takes their pending
+    /// [`View::take_dirty_rect`] and unions the results into the application
+    /// dirty region. A live chart update therefore repaints only the chart
+    /// rectangle, not the whole screen or unrelated windows.
+    ///
+    /// Data widgets placed directly on the desktop (not inside a window) are
+    /// not part of a window interior and are skipped; call
+    /// [`invalidate_rect`](Application::invalidate_rect) yourself for those.
+    pub fn invalidate_dirty_views(&mut self) {
+        let mut dirty = Vec::new();
+        let window_count = self.desktop.windows().child_count();
+        for index in 0..window_count {
+            let Some(window_view) = self.desktop.windows_mut().child_at_mut(index) else {
+                continue;
+            };
+            let Some(window) = window_view.as_any_mut().downcast_mut::<Window>() else {
+                continue;
+            };
+            let child_count = window.interior().child_count();
+            for child_index in 0..child_count {
+                let Some(child) = window.interior_mut().child_at_mut(child_index) else {
+                    continue;
+                };
+                if let Some(rect) = child.take_dirty_rect() {
+                    dirty.push(rect);
+                }
+            }
+        }
+        for rect in dirty {
+            self.invalidate_rect(rect);
+        }
+    }
+
     /// Take the last unhandled command, if any.
     ///
     /// Returns the command ID and clears it. This allows the consumer
@@ -678,6 +714,9 @@ impl Application {
 
         // 6. Deferred event queue
         self.process_deferred(event);
+
+        // 7. Data widgets mark themselves dirty; repaint only their rectangles.
+        self.invalidate_dirty_views();
     }
 
     // -------------------------------------------------------------------------
@@ -1846,6 +1885,60 @@ mod tests {
             style,
             theme_style.with_shape(CursorShape::Bar),
             "the focused editor's bar must override the theme shape"
+        );
+    }
+
+    #[test]
+    fn test_data_event_invalidates_only_the_matching_chart() {
+        use crate::data::DataUpdate;
+        use crate::line_chart::LineChart;
+
+        let mut app = Application::new(screen());
+        let mut first = Window::new(Rect::new(0, 0, 30, 10), "A");
+        first.add(Box::new(
+            LineChart::new(Rect::new(1, 1, 20, 6)).with_data_key("a"),
+        ));
+        let mut second = Window::new(Rect::new(40, 0, 30, 10), "B");
+        second.add(Box::new(
+            LineChart::new(Rect::new(1, 1, 20, 6)).with_data_key("b"),
+        ));
+        app.add_window(first);
+        app.add_window(second);
+
+        let chart_rect = app
+            .desktop()
+            .windows()
+            .child_at(0)
+            .and_then(|window| window.as_any().downcast_ref::<Window>())
+            .and_then(|window| window.interior().child_at(0))
+            .map(View::bounds)
+            .expect("chart A exists");
+
+        app.dirty_rect = None;
+        // A freshly added chart starts dirty; drain that so the assertion below
+        // measures only the rect the data event marks.
+        let window_count = app.desktop().windows().child_count();
+        for index in 0..window_count {
+            let Some(window_view) = app.desktop.windows_mut().child_at_mut(index) else {
+                continue;
+            };
+            let Some(window) = window_view.as_any_mut().downcast_mut::<Window>() else {
+                continue;
+            };
+            let child_count = window.interior().child_count();
+            for child_index in 0..child_count {
+                if let Some(child) = window.interior_mut().child_at_mut(child_index) {
+                    let _ = child.take_dirty_rect();
+                }
+            }
+        }
+        let mut event = Event::data(DataUpdate::sample("a", "cpu", 0.0, 10.0));
+        app.dispatch(&mut event);
+
+        assert_eq!(
+            app.dirty_rect,
+            Some(chart_rect),
+            "only the chart addressed by the data key may be repainted"
         );
     }
 

@@ -615,6 +615,7 @@ mod tests {
                 EventKind::Resize(_, _) => "resize",
                 EventKind::LinkHover(_) => "link-hover",
                 EventKind::LinkActivate(_) => "link-activate",
+                EventKind::Data(_) => "data",
                 EventKind::None => "none",
             };
             self.events_received.borrow_mut().push(name.to_owned());
@@ -1104,6 +1105,7 @@ mod tests {
                 EventKind::Mouse(_) => "mouse",
                 EventKind::LinkHover(_) => "link-hover",
                 EventKind::LinkActivate(_) => "link-activate",
+                EventKind::Data(_) => "data",
                 EventKind::None => "none",
             };
             self.log.borrow_mut().push(name.to_owned());

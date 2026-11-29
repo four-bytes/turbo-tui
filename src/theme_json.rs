@@ -826,6 +826,96 @@ fn default_scrollbar_track_inactive() -> StyleValue {
     StyleValue::from_style(Style::default().fg(Color::DarkGray).bg(Color::Blue))
 }
 
+// ============================================================================
+// Charts and gauges (#44)
+// ============================================================================
+
+/// Chart and gauge styles.
+///
+/// The whole section is optional in a theme file; every field falls back to the
+/// built-in Turbo Vision chart palette.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChartSection {
+    /// Axis line and ticks.
+    #[serde(default = "default_chart_axis")]
+    pub axis: StyleValue,
+    /// Grid lines.
+    #[serde(default = "default_chart_grid")]
+    pub grid: StyleValue,
+    /// Axis labels, title and legend text.
+    #[serde(default = "default_chart_label")]
+    pub label: StyleValue,
+    /// Series pen palette, indexed by `Series::palette`.
+    #[serde(default = "default_chart_series")]
+    pub series: Vec<StyleValue>,
+    /// Warning threshold and value pen.
+    #[serde(default = "default_chart_warning")]
+    pub warning: StyleValue,
+    /// Critical threshold and value pen.
+    #[serde(default = "default_chart_critical")]
+    pub critical: StyleValue,
+    /// Gauge track (unfilled part).
+    #[serde(default = "default_chart_gauge_track")]
+    pub gauge_track: StyleValue,
+}
+
+impl Default for ChartSection {
+    fn default() -> Self {
+        Self {
+            axis: default_chart_axis(),
+            grid: default_chart_grid(),
+            label: default_chart_label(),
+            series: default_chart_series(),
+            warning: default_chart_warning(),
+            critical: default_chart_critical(),
+            gauge_track: default_chart_gauge_track(),
+        }
+    }
+}
+
+fn default_chart_axis() -> StyleValue {
+    StyleValue::from_style(Style::default().fg(Color::DarkGray).bg(Color::Blue))
+}
+
+fn default_chart_grid() -> StyleValue {
+    StyleValue::from_style(Style::default().fg(Color::DarkGray).bg(Color::Blue))
+}
+
+fn default_chart_label() -> StyleValue {
+    StyleValue::from_style(Style::default().fg(Color::Yellow).bg(Color::Blue))
+}
+
+fn default_chart_series() -> Vec<StyleValue> {
+    vec![
+        StyleValue::from_style(Style::default().fg(Color::LightGreen).bg(Color::Blue)),
+        StyleValue::from_style(Style::default().fg(Color::LightCyan).bg(Color::Blue)),
+        StyleValue::from_style(Style::default().fg(Color::LightMagenta).bg(Color::Blue)),
+        StyleValue::from_style(Style::default().fg(Color::LightYellow).bg(Color::Blue)),
+    ]
+}
+
+fn default_chart_warning() -> StyleValue {
+    StyleValue::from_style(
+        Style::default()
+            .fg(Color::LightYellow)
+            .bg(Color::Blue)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn default_chart_critical() -> StyleValue {
+    StyleValue::from_style(
+        Style::default()
+            .fg(Color::LightRed)
+            .bg(Color::Blue)
+            .add_modifier(Modifier::BOLD),
+    )
+}
+
+fn default_chart_gauge_track() -> StyleValue {
+    StyleValue::from_style(Style::default().fg(Color::DarkGray).bg(Color::Blue))
+}
+
 fn default_scrollbar_thumb_inactive() -> StyleValue {
     StyleValue::from_style(Style::default().fg(Color::Gray).bg(Color::Blue))
 }
@@ -988,6 +1078,9 @@ pub struct ThemeData {
     /// Text cursor configuration.
     #[serde(default)]
     pub cursor: CursorSection,
+    /// Chart and gauge styles.
+    #[serde(default)]
+    pub chart: ChartSection,
 }
 
 // ============================================================================
@@ -1136,6 +1229,18 @@ impl ThemeData {
             memo_normal: self.memo.normal.to_style(),
             memo_focused: self.memo.focused.to_style(),
             memo_selection: self.memo.selection.to_style(),
+
+            chart_axis: self.chart.axis.to_style(),
+            chart_grid: self.chart.grid.to_style(),
+            chart_label: self.chart.label.to_style(),
+            chart_series: if self.chart.series.is_empty() {
+                Theme::turbo_vision().chart_series
+            } else {
+                self.chart.series.iter().map(StyleValue::to_style).collect()
+            },
+            chart_warning: self.chart.warning.to_style(),
+            chart_critical: self.chart.critical.to_style(),
+            chart_gauge_track: self.chart.gauge_track.to_style(),
 
             scrollbar_track: self.scrollbar.track.to_style(),
             scrollbar_track_hover: self.scrollbar.track_hover.to_style(),
@@ -1307,6 +1412,19 @@ impl ThemeData {
                 shape: theme.cursor_shape.into(),
                 blink: theme.cursor_blink,
                 width_px: theme.cursor_width_px,
+            },
+            chart: ChartSection {
+                axis: StyleValue::from_style(theme.chart_axis),
+                grid: StyleValue::from_style(theme.chart_grid),
+                label: StyleValue::from_style(theme.chart_label),
+                series: theme
+                    .chart_series
+                    .iter()
+                    .map(|style| StyleValue::from_style(*style))
+                    .collect(),
+                warning: StyleValue::from_style(theme.chart_warning),
+                critical: StyleValue::from_style(theme.chart_critical),
+                gauge_track: StyleValue::from_style(theme.chart_gauge_track),
             },
         }
     }

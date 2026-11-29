@@ -331,6 +331,7 @@ mod tests {
                 EventKind::Resize(w, h) => format!("Resize({w},{h})"),
                 EventKind::LinkHover(target) => format!("LinkHover({target:?})"),
                 EventKind::LinkActivate(target) => format!("LinkActivate({target:?})"),
+                EventKind::Data(update) => format!("Data({})", update.key()),
                 EventKind::None => "None".to_string(),
             };
             self.received_events.borrow_mut().push(desc);

@@ -25,6 +25,15 @@ pub mod view;
 // Cell-based fallback for the semantic Canvas primitives (crate-internal)
 pub(crate) mod cell_skin;
 
+// Cell-based chart/gauge fallback: braille lines and block gauges (crate-internal)
+pub(crate) mod chart_text;
+
+// Shared chart widget core (crate-internal)
+pub(crate) mod chart;
+
+// Neutral data model for charts and gauges (no styles, no glyphs)
+pub mod data;
+
 // Clip-aware rendering utilities (crate-internal)
 pub(crate) mod clip;
 
@@ -54,13 +63,17 @@ pub mod clipboard;
 pub mod opener;
 
 // Level 5: Widgets
+pub mod bar_chart;
 pub mod button;
+pub mod gauge;
 pub mod input_line;
+pub mod line_chart;
 pub mod link_label;
 pub mod listbox;
 pub mod menu_bar;
 pub mod menu_box;
 pub mod scrollbar;
+pub mod sparkline;
 pub mod static_text;
 pub mod status_bar;
 
@@ -78,6 +91,7 @@ pub mod syntax;
 /// Prelude — import this for quick access to common types.
 pub mod prelude {
     pub use crate::application::Application;
+    pub use crate::bar_chart::BarChart;
     pub use crate::canvas::{
         Bevel, Canvas, CellCanvas, Direction, FrameGadgets, FrameKind, FrameSpec, Gadget,
         GadgetState, Orientation, ScrollHover, ScrollSpec,
@@ -88,12 +102,17 @@ pub mod prelude {
         Buffer, Cell, Color, Link, LinkId, LinkTable, LinkTarget, Modifier, Position, Rect, Style,
     };
     pub use crate::cursor::{CursorShape, CursorStyle};
+    pub use crate::data::{
+        ChartKind, ChartSpec, DataUpdate, GaugeSpec, GaugeStyle, Point, Series, Severity, Threshold,
+    };
     pub use crate::desktop::Desktop;
     pub use crate::dialog::Dialog;
     pub use crate::editor::Editor;
     pub use crate::frame::{Frame, FrameConfig, FrameHover, FrameType};
+    pub use crate::gauge::Gauge;
     pub use crate::hyperlink::{HyperlinkMode, HyperlinkSupport};
     pub use crate::input_line::InputLine;
+    pub use crate::line_chart::LineChart;
     pub use crate::link_label::LinkLabel;
     pub use crate::listbox::ListBox;
     pub use crate::memo::Memo;
@@ -101,6 +120,7 @@ pub mod prelude {
     pub use crate::opener::open_url;
     pub use crate::overlay::{calculate_overlay_bounds, DropDirection, Overlay, OverlayManager};
     pub use crate::scrollbar::{ScrollBar, ScrollBarVisibility};
+    pub use crate::sparkline::Sparkline;
     pub use crate::syntax::{PlainTextHighlighter, RustHighlighter, SyntaxHighlighter};
     pub use crate::terminal::{Terminal, TestTerminal};
     pub use crate::theme::{self, ButtonSide, ScrollbarInactive};

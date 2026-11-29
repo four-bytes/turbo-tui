@@ -1,0 +1,174 @@
+//! `LineChart` — multiple series drawn as braille polylines with axes.
+//!
+//! The widget carries data, not characters: it hands its
+//! [`ChartSpec`](crate::data::ChartSpec) to [`Canvas::draw_chart`], whose
+//! default implementation renders braille dots (2 × 4 per cell). A pixel or
+//! browser canvas can override the same call and draw at its own resolution.
+//!
+//! # Example
+//!
+//! ```
+//! use turbo_tui::prelude::*;
+//!
+//! let chart = LineChart::new(Rect::new(0, 0, 40, 10))
+//!     .with_data_key("cpu")
+//!     .with_unit("%")
+//!     .with_y_range(0.0, 100.0)
+//!     .with_series(vec![
+//!         Series::new("user").with_points(vec![Point::new(0.0, 10.0), Point::new(1.0, 20.0)]),
+//!     ]);
+//! assert_eq!(chart.spec().series.len(), 1);
+//! ```
+
+use crate::canvas::Canvas;
+use crate::core::Rect;
+use crate::data::{ChartSpec, Point, Series};
+use crate::view::{Event, GrowMode, View, ViewId};
+use std::any::Any;
+
+crate::chart::define_chart_widget!(
+    LineChart,
+    crate::data::ChartKind::Line,
+    "Line chart with multiple series, axes, labels and threshold lines."
+);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::canvas::CellCanvas;
+    use crate::core::{Buffer, Rect};
+    use crate::data::{DataUpdate, Point, Series};
+    use crate::view::{Event, EventKind, View};
+
+    fn render(widget: &dyn View, area: Rect) -> Vec<String> {
+        let mut buffer = Buffer::empty(area);
+        widget.draw(&mut CellCanvas::new(&mut buffer), area);
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_line_chart_new_defaults() {
+        let chart = LineChart::new(Rect::new(0, 0, 20, 8));
+        assert_eq!(chart.bounds(), Rect::new(0, 0, 20, 8));
+        assert_eq!(chart.spec().kind, crate::data::ChartKind::Line);
+        assert!(chart.spec().show_axes);
+        assert!(!chart.can_focus());
+        assert!(chart.series().is_empty());
+    }
+
+    #[test]
+    fn test_line_chart_builder_sets_spec() {
+        let chart = LineChart::new(Rect::new(0, 0, 20, 8))
+            .with_data_key("cpu")
+            .with_unit("%")
+            .with_title("CPU")
+            .with_y_range(0.0, 100.0)
+            .with_thresholds(vec![crate::data::Threshold::new(
+                90.0,
+                crate::data::Severity::Critical,
+            )]);
+        assert_eq!(chart.data_key(), "cpu");
+        assert_eq!(chart.spec().unit, "%");
+        assert_eq!(chart.spec().title, "CPU");
+        assert_eq!(chart.spec().y_range, Some((0.0, 100.0)));
+        assert_eq!(chart.spec().thresholds.len(), 1);
+    }
+
+    #[test]
+    fn test_line_chart_data_update_appends_and_marks_dirty() {
+        let mut chart = LineChart::new(Rect::new(2, 3, 20, 8)).with_data_key("cpu");
+        let mut update = Event::data(DataUpdate::sample("cpu", "user", 1.0, 42.0));
+        chart.handle_event(&mut update);
+
+        assert!(update.handled);
+        assert_eq!(chart.series().len(), 1);
+        assert_eq!(chart.series()[0].points, vec![Point::new(1.0, 42.0)]);
+        assert_eq!(chart.take_dirty_rect(), Some(Rect::new(2, 3, 20, 8)));
+        assert_eq!(chart.take_dirty_rect(), None, "dirty rect is consumed once");
+    }
+
+    #[test]
+    fn test_line_chart_ignores_foreign_data_key() {
+        let mut chart = LineChart::new(Rect::new(0, 0, 20, 8)).with_data_key("cpu");
+        chart.take_dirty_rect();
+        let mut update = Event::data(DataUpdate::sample("memory", "used", 1.0, 42.0));
+        chart.handle_event(&mut update);
+
+        assert!(!update.handled);
+        assert!(chart.series().is_empty());
+        assert_eq!(chart.take_dirty_rect(), None);
+    }
+
+    #[test]
+    fn test_line_chart_series_update_replaces_points() {
+        let mut chart = LineChart::new(Rect::new(0, 0, 20, 8))
+            .with_data_key("cpu")
+            .with_series(vec![
+                Series::new("user").with_points(vec![Point::new(0.0, 1.0)])
+            ]);
+        let mut update = Event::data(DataUpdate::series(
+            "cpu",
+            "user",
+            vec![Point::new(0.0, 5.0), Point::new(1.0, 7.0)],
+        ));
+        chart.handle_event(&mut update);
+
+        assert_eq!(chart.series()[0].points.len(), 2);
+        assert!(matches!(update.kind, EventKind::Data(_)));
+    }
+
+    #[test]
+    fn test_line_chart_set_spec_keeps_kind() {
+        let mut chart = LineChart::new(Rect::new(0, 0, 20, 8));
+        chart.set_spec(crate::data::ChartSpec::bars());
+        assert_eq!(chart.spec().kind, crate::data::ChartKind::Line);
+    }
+
+    #[test]
+    fn test_line_chart_empty_and_tiny_rect_draw_do_not_panic() {
+        let chart = LineChart::new(Rect::new(0, 0, 0, 0));
+        let rows = render(&chart, Rect::new(0, 0, 4, 2));
+        assert_eq!(rows.len(), 2);
+        let tiny = LineChart::new(Rect::new(0, 0, 3, 2)).with_series(vec![
+            Series::new("a").with_points(vec![Point::new(0.0, 0.0), Point::new(1.0, 1.0)])
+        ]);
+        let _ = render(&tiny, Rect::new(0, 0, 3, 2));
+    }
+
+    #[test]
+    fn test_line_chart_snapshot_with_axes_threshold_and_braille() {
+        let chart = LineChart::new(Rect::new(0, 0, 24, 7))
+            .with_title("CPU")
+            .with_unit("%")
+            .with_y_range(0.0, 100.0)
+            .with_thresholds(vec![crate::data::Threshold::new(
+                80.0,
+                crate::data::Severity::Warning,
+            )])
+            .with_series(vec![Series::new("user").with_points(vec![
+                Point::new(0.0, 10.0),
+                Point::new(1.0, 50.0),
+                Point::new(2.0, 30.0),
+                Point::new(3.0, 90.0),
+            ])]);
+        let rows = render(&chart, Rect::new(0, 0, 24, 7));
+        assert_eq!(
+            rows,
+            vec![
+                "CPU                     ",
+                "100%│                 ⣀⠔",
+                "    │···············⡠⠊··",
+                "    │  ⢀⡠⠔⠊⠉⠑⠒⠢⠤⢄⣀⠔⠉    ",
+                " 0% │⠔⠊⠁                ",
+                "    └───────────────────",
+                "     0                3 ",
+            ]
+        );
+    }
+}

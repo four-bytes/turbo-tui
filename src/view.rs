@@ -101,6 +101,12 @@ pub enum EventKind {
     /// A link was activated (plain click, Ctrl+click or Enter/Space on a
     /// focused link).
     LinkActivate(crate::core::LinkTarget),
+    /// A live data update addressed to a widget key (`#44`).
+    ///
+    /// Data events are broadcast through the tree like
+    /// [`EventKind::Broadcast`]; each data widget applies the update whose key
+    /// matches and marks only itself dirty.
+    Data(crate::data::DataUpdate),
     /// No event (cleared).
     None,
 }
@@ -168,6 +174,15 @@ impl Event {
     #[must_use]
     pub fn link_activate(target: crate::core::LinkTarget) -> Self {
         Self::new(EventKind::LinkActivate(target))
+    }
+
+    /// Create a live data update event.
+    ///
+    /// Dispatch it through the application; every data widget whose key
+    /// matches applies the update and marks only its own rectangle dirty.
+    #[must_use]
+    pub fn data(update: crate::data::DataUpdate) -> Self {
+        Self::new(EventKind::Data(update))
     }
 
     /// Clear this event (mark as handled and set kind to None).
@@ -380,6 +395,19 @@ pub trait View {
     /// skipping any cells outside `clip`. Containers pass the intersection
     /// of the parent area and child bounds.
     fn draw(&self, canvas: &mut dyn Canvas, clip: Rect);
+
+    /// Takes the view's pending dirty rectangle, if any.
+    ///
+    /// Data widgets (`LineChart`, `BarChart`, `Sparkline`, `Gauge`) implement
+    /// this so [`Application::invalidate_dirty_views`] can repaint only the
+    /// updated widget instead of the whole screen. The default returns `None`:
+    /// a view without partial invalidation keeps the previous full-frame
+    /// behaviour.
+    ///
+    /// [`Application::invalidate_dirty_views`]: crate::application::Application::invalidate_dirty_views
+    fn take_dirty_rect(&mut self) -> Option<Rect> {
+        None
+    }
 
     // --- Events ---
 

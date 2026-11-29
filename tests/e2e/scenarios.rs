@@ -1546,3 +1546,49 @@ fn scenario_9_cursor_shape_editor_and_insert() {
 
     println!("scenario 9: editor cursor shape toggles bar/block on Insert");
 }
+
+// ---------------------------------------------------------------------------
+// 12 — System monitor data widgets update live (#44)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_12_system_monitor_updates_live() {
+    let Some(harness) = Harness::start_with_monitor() else {
+        return;
+    };
+
+    assert!(
+        harness.wait_for_text("System monitor", REACTION_TIMEOUT),
+        "System monitor window did not render"
+    );
+    assert!(
+        harness.wait_for_text("CPU", REACTION_TIMEOUT),
+        "CPU gauge label did not render"
+    );
+    assert!(
+        harness.wait_for_text("%", REACTION_TIMEOUT),
+        "gauge/chart percentage output did not render"
+    );
+
+    let before_grid = harness.capture();
+    let before = before_grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found");
+    let before_rows: Vec<String> = (before.y..before.bottom())
+        .map(|y| before_grid.row_text(y))
+        .collect();
+
+    let changed = wait_until(Duration::from_secs(8), || {
+        let grid = harness.capture();
+        (before.y..before.bottom())
+            .map(|y| grid.row_text(y))
+            .ne(before_rows.iter().cloned())
+    });
+    assert!(
+        changed,
+        "System monitor content did not change within 8s of /proc sampling"
+    );
+
+    println!("scenario 12: System monitor updated live from /proc");
+}

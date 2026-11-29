@@ -253,6 +253,27 @@ pub trait Canvas {
     ) {
         crate::cell_skin::draw_scrollbar(self, rect, orientation, spec, clip);
     }
+
+    /// Draws a chart from its data description.
+    ///
+    /// The default implementation is the text fallback: braille polylines
+    /// (2 × 4 dots per cell) for line charts, block bars, a block sparkline and
+    /// axis/legend text, all clipped to `clip`. Pixel and browser renderers
+    /// override this to draw the same [`ChartSpec`] at their own resolution.
+    ///
+    /// [`ChartSpec`]: crate::data::ChartSpec
+    fn draw_chart(&mut self, rect: Rect, spec: &crate::data::ChartSpec, clip: Rect) {
+        crate::chart_text::draw_chart(self, rect, spec, clip);
+    }
+
+    /// Draws a gauge from its data description.
+    ///
+    /// The default implementation is the text fallback: block bar tracks and
+    /// fills, or a braille semi-circle with a needle for
+    /// [`GaugeStyle::Barometer`](crate::data::GaugeStyle::Barometer).
+    fn draw_gauge(&mut self, rect: Rect, spec: &crate::data::GaugeSpec, clip: Rect) {
+        crate::chart_text::draw_gauge(self, rect, spec, clip);
+    }
 }
 
 /// A [`Canvas`] backed by a mutable [`Buffer`].

@@ -1,0 +1,924 @@
+//! Cell-based fallback rendering for the semantic chart and gauge primitives.
+//!
+//! Charts are drawn with braille dots (2 × 4 dots per cell) so a terminal gets
+//! a high-resolution line without a pixel backend; gauges use block elements.
+//! Everything here is theme-driven and clipped by the caller's `clip`, and no
+//! glyph or colour leaks into the neutral [`ChartSpec`] / [`GaugeSpec`] types.
+//!
+//! [`ChartSpec`]: crate::data::ChartSpec
+//! [`GaugeSpec`]: crate::data::GaugeSpec
+
+use crate::canvas::Canvas;
+use crate::core::{Rect, Style};
+use crate::data::{format_value, ChartKind, ChartSpec, GaugeSpec, GaugeStyle, Series, Severity};
+use crate::theme;
+
+/// Braille dot bit for each sub-cell position, indexed `[row][column]`.
+///
+/// A braille cell is a 2 × 4 dot matrix:
+///
+/// ```text
+/// 1 4
+/// 2 5
+/// 3 6
+/// 7 8
+/// ```
+const BRAILLE_DOTS: [[u8; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
+
+/// Vertical eighth blocks, used for partial bar heights (index 1..=7).
+const EIGHTHS_DOWN: [char; 8] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇'];
+
+/// Horizontal eighth blocks, used for partial bar widths (index 1..=7).
+const EIGHTHS_RIGHT: [char; 8] = [' ', '▏', '▎', '▍', '▌', '▋', '▊', '▉'];
+
+/// Sparkline levels: a full block for the top of the range (index 8).
+const SPARK_LEVELS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Theme pens resolved once per draw.
+struct Pens {
+    axis: Style,
+    label: Style,
+    series: Vec<Style>,
+    warning: Style,
+    critical: Style,
+    track: Style,
+}
+
+impl Pens {
+    fn current() -> Self {
+        theme::with_current(|theme| Self {
+            axis: theme.chart_axis,
+            label: theme.chart_label,
+            series: theme.chart_series.clone(),
+            warning: theme.chart_warning,
+            critical: theme.chart_critical,
+            track: theme.chart_gauge_track,
+        })
+    }
+
+    fn series(&self, index: usize) -> Style {
+        if self.series.is_empty() {
+            return self.label;
+        }
+        self.series[index % self.series.len()]
+    }
+
+    fn severity(&self, severity: Option<Severity>) -> Style {
+        match severity {
+            Some(Severity::Warning) => self.warning,
+            Some(Severity::Critical) => self.critical,
+            None => self.series(0),
+        }
+    }
+}
+
+/// Draws a chart with the cell fallback.
+pub(crate) fn draw_chart<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    rect: Rect,
+    spec: &ChartSpec,
+    clip: Rect,
+) {
+    let area = rect.intersection(clip);
+    if area.is_empty() {
+        return;
+    }
+    if spec.kind == ChartKind::Sparkline {
+        draw_sparkline(canvas, rect, spec, area);
+        return;
+    }
+
+    let pens = Pens::current();
+    let mut inner = rect;
+
+    if !spec.title.is_empty() && inner.height >= 2 {
+        put_clamped(
+            canvas,
+            inner.x,
+            inner.y,
+            &spec.title,
+            pens.label,
+            inner,
+            area,
+        );
+        inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
+    }
+
+    let mut legend_row = None;
+    if spec.show_legend
+        && inner.height >= 4
+        && spec.series.iter().any(|series| !series.label.is_empty())
+    {
+        legend_row = Some(inner.bottom().saturating_sub(1));
+        inner.height = inner.height.saturating_sub(1);
+    }
+
+    let x_bounds = spec.x_bounds();
+    let y_bounds = spec.y_bounds();
+
+    let mut plot = inner;
+    let mut x_label_row = None;
+    let axes = spec.show_axes && inner.width >= 8 && inner.height >= 4;
+    if axes {
+        let y_labels = y_bounds
+            .map(|(min, max)| vec![format_value(max, &spec.unit), format_value(min, &spec.unit)])
+            .unwrap_or_default();
+        #[allow(clippy::cast_possible_truncation)]
+        let label_width = y_labels
+            .iter()
+            .map(|label| label.len() as u16)
+            .max()
+            .unwrap_or(0);
+        let gutter = (label_width + 1).max(3).min(inner.width / 3);
+        plot = Rect::new(
+            inner.x + gutter,
+            inner.y,
+            inner.width.saturating_sub(gutter),
+            inner.height.saturating_sub(2),
+        );
+        if plot.height == 0 {
+            plot = Rect::new(
+                inner.x + gutter,
+                inner.y,
+                inner.width.saturating_sub(gutter),
+                1,
+            );
+        }
+        x_label_row = Some(plot.bottom() + 1);
+        draw_axes(
+            canvas, inner, plot, x_bounds, y_bounds, &spec.unit, &pens, area,
+        );
+    }
+
+    if plot.is_empty() {
+        draw_legend(canvas, rect, legend_row, spec, &pens, area);
+        return;
+    }
+
+    match (x_bounds, y_bounds) {
+        (Some(x_bounds), Some(y_bounds)) => {
+            draw_thresholds(canvas, plot, spec, y_bounds, &pens, area);
+            match spec.kind {
+                ChartKind::Line => draw_lines(canvas, plot, spec, x_bounds, y_bounds, &pens, area),
+                ChartKind::Bars => draw_bars(canvas, plot, spec, x_bounds, y_bounds, &pens, area),
+                ChartKind::Sparkline => {}
+            }
+            draw_x_labels(canvas, plot, x_label_row, x_bounds, &pens, area);
+        }
+        _ => {
+            put_centered(canvas, plot, "(no data)", pens.label, area);
+        }
+    }
+
+    draw_legend(canvas, rect, legend_row, spec, &pens, area);
+}
+
+/// Draws a gauge with the cell fallback.
+pub(crate) fn draw_gauge<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    rect: Rect,
+    spec: &GaugeSpec,
+    clip: Rect,
+) {
+    let area = rect.intersection(clip);
+    if area.is_empty() {
+        return;
+    }
+    let pens = Pens::current();
+    match spec.style {
+        GaugeStyle::Bar => draw_bar_gauge(canvas, rect, spec, &pens, area),
+        GaugeStyle::Barometer => draw_barometer(canvas, rect, spec, &pens, area),
+    }
+}
+
+// ============================================================================
+// Chart parts
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+fn draw_axes<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    inner: Rect,
+    plot: Rect,
+    x_bounds: Option<(f64, f64)>,
+    y_bounds: Option<(f64, f64)>,
+    unit: &str,
+    pens: &Pens,
+    clip: Rect,
+) {
+    let axis_x = plot.x.saturating_sub(1);
+    for y in inner.y..plot.bottom() {
+        canvas.put_char(axis_x, y, '│', pens.axis, clip);
+    }
+    for x in axis_x..plot.right() {
+        canvas.put_char(x, plot.bottom(), '─', pens.axis, clip);
+    }
+    canvas.put_char(axis_x, plot.bottom(), '└', pens.axis, clip);
+
+    if let Some((min, max)) = y_bounds {
+        let right = plot.x.saturating_sub(2);
+        let top = format_value(max, unit);
+        put_right(canvas, inner.x, inner.y, &top, right, pens.label, clip);
+        let bottom = format_value(min, unit);
+        put_right(
+            canvas,
+            inner.x,
+            plot.bottom().saturating_sub(1),
+            &bottom,
+            right,
+            pens.label,
+            clip,
+        );
+    }
+
+    // The x labels themselves are drawn later, once the row is known.
+    let _ = x_bounds;
+}
+
+fn draw_x_labels<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    plot: Rect,
+    row: Option<u16>,
+    x_bounds: (f64, f64),
+    pens: &Pens,
+    clip: Rect,
+) {
+    let Some(row) = row else {
+        return;
+    };
+    let min = format_value(x_bounds.0, "");
+    let row_rect = Rect::new(plot.x, row, plot.width, 1);
+    put_clamped(canvas, plot.x, row, &min, pens.label, row_rect, clip);
+    let max = format_value(x_bounds.1, "");
+    put_right(
+        canvas,
+        plot.x,
+        row,
+        &max,
+        plot.right().saturating_sub(1),
+        pens.label,
+        clip,
+    );
+}
+
+fn draw_thresholds<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    plot: Rect,
+    spec: &ChartSpec,
+    y_bounds: (f64, f64),
+    pens: &Pens,
+    clip: Rect,
+) {
+    let span = y_bounds.1 - y_bounds.0;
+    if span <= 0.0 {
+        return;
+    }
+    for threshold in &spec.thresholds {
+        if threshold.value < y_bounds.0 || threshold.value > y_bounds.1 {
+            continue;
+        }
+        let fraction = (threshold.value - y_bounds.0) / span;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let offset = ((1.0 - fraction) * f64::from(plot.height.saturating_sub(1))).round() as u16;
+        let row = plot.y + offset.min(plot.height.saturating_sub(1));
+        let style = pens.severity(Some(threshold.severity));
+        for x in plot.x..plot.right() {
+            canvas.put_char(x, row, '·', style, clip);
+        }
+    }
+}
+
+fn draw_lines<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    plot: Rect,
+    spec: &ChartSpec,
+    x_bounds: (f64, f64),
+    y_bounds: (f64, f64),
+    pens: &Pens,
+    clip: Rect,
+) {
+    let width = usize::from(plot.width);
+    let height = usize::from(plot.height);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let mut masks: Vec<Vec<u8>> = spec
+        .series
+        .iter()
+        .map(|_| vec![0u8; width * height])
+        .collect();
+
+    for (index, series) in spec.series.iter().enumerate() {
+        let mask = &mut masks[index];
+        let mut previous: Option<(i32, i32)> = None;
+        for point in &series.points {
+            let sub_x = map_x_sub(point.x, x_bounds, width);
+            let sub_y = map_y_sub(point.y, y_bounds, height);
+            match previous {
+                Some((from_x, from_y)) => {
+                    bresenham(mask, width, height, from_x, from_y, sub_x, sub_y);
+                }
+                None => set_dot(mask, width, height, sub_x, sub_y),
+            }
+            previous = Some((sub_x, sub_y));
+        }
+    }
+
+    for row in 0..height {
+        for col in 0..width {
+            let mut glyph = ' ';
+            let mut style = None;
+            for (index, series) in spec.series.iter().enumerate() {
+                let bits = masks[index][row * width + col];
+                if bits != 0 {
+                    glyph = braille_char(bits);
+                    style = Some(pens.series(series.palette));
+                }
+            }
+            if let Some(style) = style {
+                #[allow(clippy::cast_possible_truncation)]
+                canvas.put_char(plot.x + col as u16, plot.y + row as u16, glyph, style, clip);
+            }
+        }
+    }
+}
+
+fn draw_bars<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    plot: Rect,
+    spec: &ChartSpec,
+    x_bounds: (f64, f64),
+    y_bounds: (f64, f64),
+    pens: &Pens,
+    clip: Rect,
+) {
+    let slots = spec
+        .series
+        .iter()
+        .map(Series::len)
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    #[allow(clippy::cast_possible_truncation)]
+    let slot_width = (usize::from(plot.width) / slots).max(1) as u16;
+    #[allow(clippy::cast_possible_truncation)]
+    let series_count = spec.series.len().max(1) as u16;
+    let bar_width = (slot_width / series_count).max(1);
+    let span = y_bounds.1 - y_bounds.0;
+
+    for (index, series) in spec.series.iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let offset = index as u16 * bar_width;
+        for point in &series.points {
+            let fraction = if span <= 0.0 {
+                0.0
+            } else {
+                ((point.y - y_bounds.0) / span).clamp(0.0, 1.0)
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let slot = ((point.x - x_bounds.0) / (x_bounds.1 - x_bounds.0).max(f64::EPSILON)
+                * f64::from(slots.saturating_sub(1) as u16))
+            .round() as u16;
+            let x = (plot.x + slot * slot_width + offset).min(plot.right().saturating_sub(1));
+            let style = pens.severity(spec.severity_at(point.y));
+            draw_bar_column(canvas, plot, x, bar_width, fraction, style, clip);
+        }
+    }
+}
+
+fn draw_bar_column<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    plot: Rect,
+    x: u16,
+    width: u16,
+    fraction: f64,
+    style: Style,
+    clip: Rect,
+) {
+    if plot.height == 0 {
+        return;
+    }
+    let total = fraction * f64::from(plot.height);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let full = total.floor() as u16;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let eighth = ((total - f64::from(full)) * 8.0).round() as usize;
+    for row in 0..plot.height {
+        let from_bottom = row;
+        let glyph = if from_bottom < full.min(plot.height) {
+            '█'
+        } else if from_bottom == full && eighth > 0 {
+            EIGHTHS_DOWN[eighth.min(7)]
+        } else {
+            continue;
+        };
+        let y = plot.bottom().saturating_sub(1 + row);
+        for dx in 0..width {
+            if x + dx < plot.right() {
+                canvas.put_char(x + dx, y, glyph, style, clip);
+            }
+        }
+    }
+}
+
+fn draw_sparkline<C: Canvas + ?Sized>(canvas: &mut C, rect: Rect, spec: &ChartSpec, clip: Rect) {
+    if rect.is_empty() {
+        return;
+    }
+    let pens = Pens::current();
+    let Some(x_bounds) = spec.x_bounds() else {
+        return;
+    };
+    let Some(y_bounds) = spec.y_bounds() else {
+        return;
+    };
+    let span = y_bounds.1 - y_bounds.0;
+    #[allow(clippy::cast_possible_truncation)]
+    let rows = (spec.series.len() as u16).min(rect.height).max(1);
+    let width = usize::from(rect.width);
+
+    for (index, series) in spec.series.iter().take(usize::from(rows)).enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let row_y = rect.y + rect.height - rows + index as u16;
+        let mut columns: Vec<Option<f64>> = vec![None; width];
+        for point in &series.points {
+            let col = map_column(point.x, x_bounds, width);
+            columns[col] = Some(point.y);
+        }
+        for (col, value) in columns.iter().enumerate() {
+            let Some(value) = value else {
+                continue;
+            };
+            let fraction = if span <= 0.0 {
+                0.0
+            } else {
+                ((value - y_bounds.0) / span).clamp(0.0, 1.0)
+            };
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let level = (fraction * 8.0).round() as usize;
+            let glyph = SPARK_LEVELS[level.clamp(1, 8)];
+            let style = pens.severity(spec.severity_at(*value));
+            #[allow(clippy::cast_possible_truncation)]
+            canvas.put_char(rect.x + col as u16, row_y, glyph, style, clip);
+        }
+    }
+}
+
+fn draw_legend<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    rect: Rect,
+    row: Option<u16>,
+    spec: &ChartSpec,
+    pens: &Pens,
+    clip: Rect,
+) {
+    let Some(row) = row else {
+        return;
+    };
+    let mut x = rect.x;
+    for series in &spec.series {
+        if series.label.is_empty() {
+            continue;
+        }
+        let pen = pens.series(series.palette);
+        let label = format!("■ {}", series.label);
+        #[allow(clippy::cast_possible_truncation)]
+        let width = u16::try_from(label.chars().count()).unwrap_or(u16::MAX);
+        if x + width > rect.right() {
+            break;
+        }
+        put_clamped(canvas, x, row, &label, pen, rect, clip);
+        x = x.saturating_add(width + 1);
+    }
+}
+
+// ============================================================================
+// Gauges
+// ============================================================================
+
+fn gauge_text(spec: &GaugeSpec) -> String {
+    let value = format_value(spec.value, &spec.unit);
+    if spec.label.is_empty() {
+        value
+    } else {
+        format!("{} {value}", spec.label)
+    }
+}
+
+fn draw_bar_gauge<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    rect: Rect,
+    spec: &GaugeSpec,
+    pens: &Pens,
+    clip: Rect,
+) {
+    let style = pens.severity(spec.severity());
+    let text = gauge_text(spec);
+
+    if rect.height == 1 {
+        let text_len = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+        let bar_width = if rect.width > text_len + 2 {
+            rect.width.saturating_sub(text_len + 1)
+        } else {
+            rect.width
+        };
+        draw_horizontal_bar(
+            canvas,
+            rect.x,
+            rect.y,
+            bar_width,
+            spec.fraction(),
+            style,
+            pens,
+            clip,
+        );
+        if rect.width > text_len + 2 {
+            put_clamped(
+                canvas,
+                rect.right().saturating_sub(text_len),
+                rect.y,
+                &text,
+                pens.label,
+                rect,
+                clip,
+            );
+        }
+        return;
+    }
+
+    put_clamped(canvas, rect.x, rect.y, &text, pens.label, rect, clip);
+    let bar = Rect::new(
+        rect.x,
+        rect.y + 1,
+        rect.width,
+        rect.height.saturating_sub(1),
+    );
+    if bar.is_empty() {
+        return;
+    }
+    let total_cells = u32::from(bar.width) * u32::from(bar.height);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let filled = (spec.fraction() * f64::from(total_cells)).round() as u32;
+    let full_rows = filled / u32::from(bar.width);
+    let remainder = filled % u32::from(bar.width);
+    #[allow(clippy::cast_possible_truncation)]
+    let full_rows = full_rows as u16;
+    #[allow(clippy::cast_possible_truncation)]
+    let remainder = remainder as u16;
+
+    for row in 0..bar.height {
+        let y = bar.bottom().saturating_sub(1 + row);
+        let (glyph, pen) = if row < full_rows {
+            ('█', style)
+        } else if row == full_rows && remainder > 0 {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            let level = ((f64::from(remainder) / f64::from(bar.width)) * 8.0).round() as usize;
+            (EIGHTHS_RIGHT[level.clamp(1, 7)], style)
+        } else {
+            ('░', pens.track)
+        };
+        for dx in 0..bar.width {
+            canvas.put_char(bar.x + dx, y, glyph, pen, clip);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_horizontal_bar<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    x: u16,
+    y: u16,
+    width: u16,
+    fraction: f64,
+    style: Style,
+    pens: &Pens,
+    clip: Rect,
+) {
+    let total = fraction * f64::from(width);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let full = total.floor() as u16;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let eighth = ((total - f64::from(full)) * 8.0).round() as usize;
+    for dx in 0..width {
+        let (glyph, pen) = if dx < full.min(width) {
+            ('█', style)
+        } else if dx == full && eighth > 0 {
+            (EIGHTHS_RIGHT[eighth.min(7)], style)
+        } else {
+            ('░', pens.track)
+        };
+        canvas.put_char(x + dx, y, glyph, pen, clip);
+    }
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn draw_barometer<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    rect: Rect,
+    spec: &GaugeSpec,
+    pens: &Pens,
+    clip: Rect,
+) {
+    if rect.width < 6 || rect.height < 4 {
+        draw_bar_gauge(canvas, rect, spec, pens, clip);
+        return;
+    }
+    let style = pens.severity(spec.severity());
+    let width = usize::from(rect.width);
+    let height = usize::from(rect.height);
+    let sub_width = (width * 2) as i32;
+    let sub_height = (height * 4) as i32;
+    let center_x = sub_width / 2;
+    let center_y = sub_height - 1;
+    let radius = (sub_width / 2 - 1).min(sub_height - 2).max(2);
+    let mut arc = vec![0u8; width * height];
+    let mut needle = vec![0u8; width * height];
+
+    // Semi-circle from 180° to 0°.
+    for step in 0..=360 {
+        let angle = std::f64::consts::PI - f64::from(step) * std::f64::consts::PI / 360.0;
+        for offset in 0..=1 {
+            let r = radius - offset;
+            #[allow(clippy::cast_possible_truncation)]
+            let x = center_x + (f64::from(r) * angle.cos()).round() as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let y = center_y - (f64::from(r) * angle.sin()).round() as i32;
+            set_dot(&mut arc, width, height, x, y);
+        }
+    }
+
+    // Quarter ticks.
+    for quarter in 0..=4 {
+        let fraction = f64::from(quarter) / 4.0;
+        let angle = std::f64::consts::PI - fraction * std::f64::consts::PI;
+        for r in (radius - 3).max(1)..=radius {
+            #[allow(clippy::cast_possible_truncation)]
+            let x = center_x + (f64::from(r) * angle.cos()).round() as i32;
+            #[allow(clippy::cast_possible_truncation)]
+            let y = center_y - (f64::from(r) * angle.sin()).round() as i32;
+            set_dot(&mut arc, width, height, x, y);
+        }
+    }
+
+    // Needle.
+    let angle = std::f64::consts::PI - spec.fraction() * std::f64::consts::PI;
+    let tip_radius = f64::from((radius - 2).max(1));
+    #[allow(clippy::cast_possible_truncation)]
+    let tip_x = center_x + (tip_radius * angle.cos()).round() as i32;
+    #[allow(clippy::cast_possible_truncation)]
+    let tip_y = center_y - (tip_radius * angle.sin()).round() as i32;
+    bresenham(&mut needle, width, height, center_x, center_y, tip_x, tip_y);
+
+    for row in 0..height {
+        for col in 0..width {
+            let bits = needle[row * width + col];
+            let (mask, pen) = if bits != 0 {
+                (bits, style)
+            } else {
+                (arc[row * width + col], pens.axis)
+            };
+            if mask != 0 {
+                #[allow(clippy::cast_possible_truncation)]
+                canvas.put_char(
+                    rect.x + col as u16,
+                    rect.y + row as u16,
+                    braille_char(mask),
+                    pen,
+                    clip,
+                );
+            }
+        }
+    }
+
+    if !spec.label.is_empty() && height >= 5 {
+        put_centered(
+            canvas,
+            Rect::new(rect.x, rect.y, rect.width, 1),
+            &spec.label,
+            pens.label,
+            clip,
+        );
+    }
+    let value = format_value(spec.value, &spec.unit);
+    let value_row = rect.y + rect.height.saturating_sub(2);
+    put_centered(
+        canvas,
+        Rect::new(rect.x, value_row, rect.width, 1),
+        &value,
+        pens.label,
+        clip,
+    );
+}
+
+// ============================================================================
+// Braille / geometry helpers
+// ============================================================================
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn map_x_sub(value: f64, (min, max): (f64, f64), cells: usize) -> i32 {
+    let span = max - min;
+    if span.abs() <= f64::EPSILON || cells == 0 {
+        return 0;
+    }
+    let sub = (cells * 2).saturating_sub(1);
+    (((value - min) / span) * sub as f64)
+        .round()
+        .clamp(0.0, sub as f64) as i32
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn map_y_sub(value: f64, (min, max): (f64, f64), cells: usize) -> i32 {
+    let span = max - min;
+    if span.abs() <= f64::EPSILON || cells == 0 {
+        return 0;
+    }
+    let sub = (cells * 4).saturating_sub(1);
+    let fraction = ((value - min) / span).clamp(0.0, 1.0);
+    ((1.0 - fraction) * sub as f64)
+        .round()
+        .clamp(0.0, sub as f64) as i32
+}
+
+#[allow(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn map_column(value: f64, (min, max): (f64, f64), width: usize) -> usize {
+    if width == 0 {
+        return 0;
+    }
+    let span = max - min;
+    if span.abs() <= f64::EPSILON {
+        return 0;
+    }
+    (((value - min) / span) * (width - 1) as f64)
+        .round()
+        .clamp(0.0, (width - 1) as f64) as usize
+}
+
+fn set_dot(mask: &mut [u8], width: usize, height: usize, x: i32, y: i32) {
+    if x < 0 || y < 0 {
+        return;
+    }
+    #[allow(clippy::cast_sign_loss, clippy::cast_possible_truncation)]
+    let (x, y) = (x as usize, y as usize);
+    if x >= width * 2 || y >= height * 4 {
+        return;
+    }
+    let cell = (y / 4) * width + x / 2;
+    mask[cell] |= BRAILLE_DOTS[y % 4][x % 2];
+}
+
+fn bresenham(mask: &mut [u8], width: usize, height: usize, x0: i32, y0: i32, x1: i32, y1: i32) {
+    let (mut x, mut y) = (x0, y0);
+    let dx = (x1 - x0).abs();
+    let dy = -(y1 - y0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut error = dx + dy;
+    loop {
+        set_dot(mask, width, height, x, y);
+        if x == x1 && y == y1 {
+            break;
+        }
+        let doubled = 2 * error;
+        if doubled >= dy {
+            error += dy;
+            x += sx;
+        }
+        if doubled <= dx {
+            error += dx;
+            y += sy;
+        }
+    }
+}
+
+fn braille_char(bits: u8) -> char {
+    char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' ')
+}
+
+// ============================================================================
+// Text helpers
+// ============================================================================
+
+/// Writes `text` at `(x, y)`, truncated to `bounds` and clipped to `clip`.
+fn put_clamped<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    x: u16,
+    y: u16,
+    text: &str,
+    style: Style,
+    bounds: Rect,
+    clip: Rect,
+) {
+    if y < bounds.y || y >= bounds.bottom() || x < bounds.x || x >= bounds.right() {
+        return;
+    }
+    let max_chars = usize::from(bounds.right().saturating_sub(x));
+    let truncated: String = text.chars().take(max_chars).collect();
+    canvas.draw_text(x, y, &truncated, style, clip);
+}
+
+/// Writes `text` right-aligned so it ends at `right`.
+fn put_right<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    left: u16,
+    y: u16,
+    text: &str,
+    right: u16,
+    style: Style,
+    clip: Rect,
+) {
+    #[allow(clippy::cast_possible_truncation)]
+    let len = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+    let x = right.saturating_sub(len);
+    if x >= left {
+        canvas.draw_text(x, y, text, style, clip);
+    }
+}
+
+/// Writes `text` centered inside `rect`.
+fn put_centered<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    rect: Rect,
+    text: &str,
+    style: Style,
+    clip: Rect,
+) {
+    if rect.width == 0 {
+        return;
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    let len = u16::try_from(text.chars().count()).unwrap_or(u16::MAX);
+    if len > rect.width {
+        put_clamped(canvas, rect.x, rect.y, text, style, rect, clip);
+        return;
+    }
+    let x = rect.x + (rect.width - len) / 2;
+    canvas.draw_text(x, rect.y, text, style, clip);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_braille_char_uses_dot_bits() {
+        assert_eq!(braille_char(0), '⠀');
+        assert_eq!(braille_char(0x01), '⠁');
+        assert_eq!(braille_char(0xFF), '⣿');
+    }
+
+    #[test]
+    fn test_set_dot_maps_corner_bits() {
+        let mut mask = vec![0u8; 1];
+        set_dot(&mut mask, 1, 1, 0, 0);
+        assert_eq!(mask[0], 0x01);
+        set_dot(&mut mask, 1, 1, 1, 3);
+        assert_eq!(mask[0], 0x01 | 0x80);
+    }
+
+    #[test]
+    fn test_set_dot_ignores_out_of_bounds() {
+        let mut mask = vec![0u8; 1];
+        set_dot(&mut mask, 1, 1, -1, 0);
+        set_dot(&mut mask, 1, 1, 2, 0);
+        set_dot(&mut mask, 1, 1, 0, 4);
+        assert_eq!(mask[0], 0);
+    }
+
+    #[test]
+    fn test_bresenham_draws_horizontal_line() {
+        let mut mask = vec![0u8; 2];
+        bresenham(&mut mask, 2, 1, 0, 0, 3, 0);
+        assert_eq!(mask[0], 0x01 | 0x08);
+        assert_eq!(mask[1], 0x01 | 0x08);
+    }
+
+    #[test]
+    fn test_map_x_sub_endpoints() {
+        assert_eq!(map_x_sub(0.0, (0.0, 10.0), 5), 0);
+        assert_eq!(map_x_sub(10.0, (0.0, 10.0), 5), 9);
+    }
+
+    #[test]
+    fn test_map_y_sub_inverts_axis() {
+        assert_eq!(map_y_sub(0.0, (0.0, 10.0), 2), 7);
+        assert_eq!(map_y_sub(10.0, (0.0, 10.0), 2), 0);
+    }
+
+    #[test]
+    fn test_map_column_clamps() {
+        assert_eq!(map_column(-5.0, (0.0, 10.0), 4), 0);
+        assert_eq!(map_column(50.0, (0.0, 10.0), 4), 3);
+    }
+}

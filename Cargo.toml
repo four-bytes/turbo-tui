@@ -14,9 +14,9 @@ readme = "README.md"
 [features]
 default = ["json-themes"]
 json-themes = ["dep:serde", "dep:serde_json"]
-# Dual UI protocol + RecordingCanvas. Off by default: the default build gains
-# no dependencies.
-web = ["dep:serde", "dep:serde_json"]
+# Dual UI protocol + RecordingCanvas + axum/WebSocket host. Off by default:
+# the default build gains no dependencies.
+web = ["dep:serde", "dep:serde_json", "dep:tokio", "dep:axum", "dep:getrandom"]
 
 [dependencies]
 crossterm = "0.28"
@@ -24,9 +24,18 @@ unicode-segmentation = "1"
 unicode-width = "0.2"
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
+# Web host (feature `web`). `macros` is required for `tokio::select!`.
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "macros"], optional = true }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "ws"], optional = true }
+getrandom = { version = "0.3", optional = true }
 
 [dev-dependencies]
 unicode-width = "0.2"
+# Integration test for the WebSocket host (later wave).
+tokio-tungstenite = { version = "0.28", default-features = false, features = ["connect", "handshake"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
+# StreamExt/SinkExt for the tokio-tungstenite stream; not re-exported by 0.28.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
 
 [lints.rust]
 unsafe_code = "forbid"

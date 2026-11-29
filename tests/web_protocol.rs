@@ -395,8 +395,10 @@ fn test_default_build_gains_no_dependencies() {
         "web must stay off by default"
     );
     assert!(
-        flattened.contains("web = [\"dep:serde\", \"dep:serde_json\"]"),
-        "web only enables the already-optional serialization deps"
+        flattened.contains(
+            "web = [\"dep:serde\", \"dep:serde_json\", \"dep:tokio\", \"dep:axum\", \"dep:getrandom\"]"
+        ),
+        "web enables the optional serialization and host deps"
     );
     assert!(
         flattened.contains("serde = { version = \"1\", features = [\"derive\"], optional = true }"),

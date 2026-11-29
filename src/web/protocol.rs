@@ -2,6 +2,16 @@
 //!
 //! Shapes follow `docs/ADR-dual-ui.md`; open points this module settles are
 //! recorded in that ADR under "Addendum (#42)". JSON v1, feature `web`.
+//!
+//! Additive fields introduced by the host (#43), all optional on the wire so
+//! older clients keep parsing and older servers keep validating:
+//!
+//! - `welcome.client`: the connection's own client id (`Option<u64>`), so a
+//!   client can tell which controller id is itself.
+//! - `snapshot.desktop` and `wm.desktop`: the desktop size in cells
+//!   (`Option<CellSize>`), so a client learns the surface size from deltas too.
+//!
+//! All three use `#[serde(default, skip_serializing_if = "Option::is_none")]`.
 
 use serde::{Deserialize, Serialize};
 
@@ -1314,6 +1324,9 @@ pub enum ServerKind {
         desktop: CellSize,
         /// Controller lease.
         controller: Option<u64>,
+        /// This connection's own client id.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<u64>,
     },
     /// Full state on connect/resync.
     Snapshot {
@@ -1325,6 +1338,9 @@ pub enum ServerKind {
         layers: Vec<Layer>,
         /// Cursor.
         cursor: Option<CursorState>,
+        /// Desktop size in cells (additive, #43).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop: Option<CellSize>,
     },
     /// Full WM state.
     Wm {
@@ -1334,6 +1350,9 @@ pub enum ServerKind {
         focus: Option<u64>,
         /// Controller lease.
         controller: Option<u64>,
+        /// Desktop size in cells (additive, #43).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        desktop: Option<CellSize>,
     },
     /// Full replacement of one layer.
     Layer {
@@ -1543,6 +1562,7 @@ impl Frame {
                 wm: self.wm.clone(),
                 layers: self.layers.clone(),
                 cursor: self.cursor.clone(),
+                desktop: Some(self.desktop),
             },
         )
     }
@@ -1786,11 +1806,33 @@ mod tests {
                     rows: 40,
                 },
                 controller: None,
+                client: Some(7),
             },
         );
         let text = message.encode().unwrap();
         assert!(text.contains("\"type\":\"welcome\""));
+        assert!(text.contains("\"client\":7"));
         assert_eq!(message, ServerMessage::decode(&text).unwrap());
+    }
+
+    #[test]
+    fn test_additive_optional_fields_default_when_absent() {
+        let welcome = r#"{"protocol":1,"seq":0,"type":"welcome","schema_version":1,"session":"s","role":"viewer","capabilities":[],"renderer":"cell","base_metric":{"width":8,"height":16},"desktop":{"cols":80,"rows":24},"controller":null}"#;
+        match ServerMessage::decode(welcome).unwrap().kind {
+            ServerKind::Welcome { client, .. } => assert_eq!(client, None),
+            other => panic!("expected welcome, got {other:?}"),
+        }
+        let wm =
+            r#"{"protocol":1,"seq":2,"type":"wm","windows":[],"focus":null,"controller":null}"#;
+        match ServerMessage::decode(wm).unwrap().kind {
+            ServerKind::Wm { desktop, .. } => assert_eq!(desktop, None),
+            other => panic!("expected wm, got {other:?}"),
+        }
+        let snapshot = r#"{"protocol":1,"seq":3,"type":"snapshot","skin":null,"wm":{"windows":[],"focus":null,"controller":null},"layers":[],"cursor":null}"#;
+        match ServerMessage::decode(snapshot).unwrap().kind {
+            ServerKind::Snapshot { desktop, .. } => assert_eq!(desktop, None),
+            other => panic!("expected snapshot, got {other:?}"),
+        }
     }
 
     #[test]

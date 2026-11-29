@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="dark">
+    <title>turbo-tui — web session</title>
+    <link rel="stylesheet" href="/style.css">
+  </head>
+  <body>
+    <header id="bar">
+      <form id="connect-form" autocomplete="off">
+        <label for="token">Token</label>
+        <input
+          id="token"
+          name="token"
+          type="password"
+          autocomplete="current-password"
+          spellcheck="false"
+          placeholder="token printed by turbo-tui"
+        >
+        <button type="submit" id="connect">Connect</button>
+        <button type="button" id="disconnect" hidden>Disconnect</button>
+      </form>
+      <div class="badges">
+        <span id="status" class="badge" data-state="idle">offline</span>
+        <span id="role" class="badge" data-role="viewer">VIEWER</span>
+        <span id="peer" class="peer">no session</span>
+      </div>
+      <div id="stats" class="stats" aria-live="off"></div>
+    </header>
+    <div id="banner" class="banner" role="status" hidden></div>
+    <main id="stage">
+      <canvas id="screen" role="img" aria-label="turbo-tui session"></canvas>
+      <div id="readonly" class="readonly" hidden>read-only</div>
+    </main>
+    <footer id="wmstrip" class="wmstrip"
+      aria-label="window manager state"></footer>
+    <noscript>This client needs JavaScript and WebSocket support.</noscript>
+    <script src="/client.js" defer></script>
+  </body>
+</html>

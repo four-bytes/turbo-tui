@@ -97,6 +97,21 @@ diverging frame/cell identifies the bug deterministically.
 
 🟢 **v0.4.0 — Released** — 565 unit + 8 integration + 4 doc tests, 34 source files, ~24,000 lines. Clippy pedantic clean, zero unsafe.
 
+## Dual UI (feature `web`)
+
+One session, two frontends: the terminal and a browser render the same view tree
+and window manager natively — drag a window in one and it moves in the other.
+Run it with:
+
+```bash
+cargo run --example demo --features web
+```
+
+The demo prints a token; paste it into the page at `http://127.0.0.1:7878/`.
+Defaults are loopback-only with a required token; the browser is read-only
+unless you pass `--web-control`. Details, security defaults and measurements:
+[`docs/WEB-HOST.md`](docs/WEB-HOST.md).
+
 ## Quick Start
 
 ```toml

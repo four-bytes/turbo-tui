@@ -168,6 +168,25 @@ mod tests {
     }
 
     #[test]
+    fn test_line_chart_fills_whole_area_with_window_background() {
+        use crate::core::Color;
+        let area = Rect::new(0, 0, 20, 6);
+        let chart = LineChart::new(area);
+        let mut buffer = Buffer::empty(area);
+        chart.draw(&mut CellCanvas::new(&mut buffer), area);
+        let expected = crate::theme::with_current(|t| t.window_interior.bg.unwrap_or(Color::Reset));
+        for y in 0..area.height {
+            for x in 0..area.width {
+                assert_eq!(
+                    buffer[(x, y)].bg,
+                    expected,
+                    "cell ({x},{y}) must carry the theme background"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn test_line_chart_snapshot_with_axes_threshold_and_braille() {
         let chart = LineChart::new(Rect::new(0, 0, 24, 7))
             .with_title("CPU")

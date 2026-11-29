@@ -9,6 +9,7 @@
 use crate::canvas::Canvas;
 use crate::core::Rect;
 use crate::data::{ChartKind, ChartSpec, DataUpdate, Series};
+use crate::theme;
 use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId};
 
 /// State shared by every chart widget.
@@ -108,7 +109,15 @@ impl ChartCore {
 
     pub(crate) fn draw(&self, canvas: &mut dyn Canvas, clip: Rect) {
         let rect = self.base.bounds();
-        canvas.draw_chart(rect, &self.spec, rect.intersection(clip));
+        let area = rect.intersection(clip);
+        if area.is_empty() {
+            return;
+        }
+        // Own the whole area before drawing: partial repaints (data updates)
+        // clip to this rect, so the chart cannot rely on the owning window's
+        // interior fill. Same contract as Memo/Editor since #73.
+        canvas.fill(area, ' ', theme::with_current(|t| t.window_interior));
+        canvas.draw_chart(rect, &self.spec, area);
     }
 
     pub(crate) fn bounds(&self) -> Rect {

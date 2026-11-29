@@ -83,6 +83,7 @@ pub(crate) fn draw_chart<C: Canvas + ?Sized>(
     if area.is_empty() {
         return;
     }
+    canvas.fill(area, ' ', theme::with_current(|t| t.window_interior));
     if spec.kind == ChartKind::Sparkline {
         draw_sparkline(canvas, rect, spec, area);
         return;
@@ -192,6 +193,7 @@ pub(crate) fn draw_gauge<C: Canvas + ?Sized>(
     if area.is_empty() {
         return;
     }
+    canvas.fill(area, ' ', theme::with_current(|t| t.window_interior));
     let pens = Pens::current();
     match spec.style {
         GaugeStyle::Bar => draw_bar_gauge(canvas, rect, spec, &pens, area),
@@ -931,8 +933,40 @@ fn put_centered<C: Canvas + ?Sized>(
 mod tests {
     use super::*;
     use crate::canvas::CellCanvas;
-    use crate::core::Buffer;
+    use crate::core::{Buffer, Color};
     use crate::data::Point;
+
+    fn expected_bg() -> Color {
+        crate::theme::with_current(|t| t.window_interior.bg.unwrap_or(Color::Reset))
+    }
+
+    #[test]
+    fn test_draw_chart_primitive_fills_area_with_window_background() {
+        let area = Rect::new(0, 0, 24, 8);
+        let spec = ChartSpec::line().with_y_range(0.0, 100.0);
+        let mut buffer = Buffer::empty(area);
+        let mut canvas = CellCanvas::new(&mut buffer);
+        canvas.draw_chart(area, &spec, area);
+        for y in 0..area.height {
+            for x in 0..area.width {
+                assert_eq!(buffer[(x, y)].bg, expected_bg(), "({x},{y})");
+            }
+        }
+    }
+
+    #[test]
+    fn test_draw_gauge_primitive_fills_area_with_window_background() {
+        let area = Rect::new(0, 0, 24, 4);
+        let spec = GaugeSpec::bar(42.0, "MEM");
+        let mut buffer = Buffer::empty(area);
+        let mut canvas = CellCanvas::new(&mut buffer);
+        canvas.draw_gauge(area, &spec, area);
+        for y in 0..area.height {
+            for x in 0..area.width {
+                assert_eq!(buffer[(x, y)].bg, expected_bg(), "({x},{y})");
+            }
+        }
+    }
 
     #[test]
     fn test_braille_char_uses_dot_bits() {

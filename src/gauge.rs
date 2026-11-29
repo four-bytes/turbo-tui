@@ -18,6 +18,7 @@
 use crate::canvas::Canvas;
 use crate::core::Rect;
 use crate::data::{DataUpdate, GaugeSpec, Threshold};
+use crate::theme;
 use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId};
 use std::any::Any;
 
@@ -201,7 +202,13 @@ impl View for Gauge {
 
     fn draw(&self, canvas: &mut dyn Canvas, clip: Rect) {
         let rect = self.base.bounds();
-        canvas.draw_gauge(rect, &self.spec, rect.intersection(clip));
+        let area = rect.intersection(clip);
+        if area.is_empty() {
+            return;
+        }
+        // See ChartCore::draw: gauges fill their own area for partial repaints.
+        canvas.fill(area, ' ', theme::with_current(|t| t.window_interior));
+        canvas.draw_gauge(rect, &self.spec, area);
     }
 
     fn handle_event(&mut self, event: &mut Event) {
@@ -400,6 +407,25 @@ mod tests {
                 .any(|row| row.chars().any(|c| ('\u{2800}'..='\u{28ff}').contains(&c))),
             "barometer must draw braille dots: {rows:?}"
         );
+    }
+
+    #[test]
+    fn test_gauge_fills_whole_area_with_window_background() {
+        use crate::core::Color;
+        let area = Rect::new(0, 0, 20, 3);
+        let gauge = Gauge::new(area);
+        let mut buffer = Buffer::empty(area);
+        gauge.draw(&mut CellCanvas::new(&mut buffer), area);
+        let expected = crate::theme::with_current(|t| t.window_interior.bg.unwrap_or(Color::Reset));
+        for y in 0..area.height {
+            for x in 0..area.width {
+                assert_eq!(
+                    buffer[(x, y)].bg,
+                    expected,
+                    "cell ({x},{y}) must carry the theme background"
+                );
+            }
+        }
     }
 
     #[test]

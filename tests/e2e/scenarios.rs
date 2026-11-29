@@ -1685,6 +1685,73 @@ fn widest_rule_span_in_rows(
     best
 }
 
+/// True when any cell below `header_row` inside `region` shows a vertical block
+/// bar glyph (full `█` or an eighth block), proving the sparkline band is drawn.
+fn sparkline_has_block_bars(grid: &Grid, region: Rect80, header_row: u16) -> bool {
+    (header_row + 1..region.bottom()).any(|y| {
+        (region.x + 1..region.right()).any(|x| {
+            grid.cell(x, y).is_some_and(|cell| {
+                matches!(
+                    cell.symbol.as_str(),
+                    "█" | "▁" | "▂" | "▃" | "▄" | "▅" | "▆" | "▇"
+                )
+            })
+        })
+    })
+}
+
+/// Block-bar glyphs a sparkline band may draw.
+fn is_bar_glyph(symbol: &str) -> bool {
+    matches!(symbol, "█" | "▁" | "▂" | "▃" | "▄" | "▅" | "▆" | "▇")
+}
+
+/// Columns inside the plotted data range (`first..=last` bar column) that show
+/// no bar glyph in any band row below `header_row`.
+///
+/// The x range is bucketed per column and sparse buckets hold the previous
+/// value, so widening the widget must never open a blank column inside the
+/// measured range.
+fn blank_bar_columns(grid: &Grid, region: Rect80, header_row: u16) -> Vec<u16> {
+    let drawn: Vec<u16> = (region.x + 1..region.right())
+        .filter(|&x| {
+            (header_row + 1..region.bottom()).any(|y| {
+                grid.cell(x, y)
+                    .is_some_and(|cell| is_bar_glyph(&cell.symbol))
+            })
+        })
+        .collect();
+    let (Some(first), Some(last)) = (drawn.first(), drawn.last()) else {
+        return Vec::new();
+    };
+    (*first..=*last).filter(|x| !drawn.contains(x)).collect()
+}
+
+/// Row inside `region` that carries both x-axis time labels (`0 s` and `60 s`)
+/// but is not the chart title.
+fn time_label_row(grid: &Grid, region: Rect80) -> Option<u16> {
+    (region.y..region.bottom()).find(|&y| {
+        let row = grid.row_text(y);
+        row.contains("0 s") && row.contains("60 s") && !row.contains("history")
+    })
+}
+
+/// Captures repeatedly until the MEM sparkline shows block bars.
+///
+/// The demo dispatches its first `/proc` sample shortly after startup, so the
+/// sparkline title is visible before the series has data.
+fn wait_for_sparkline_bars(harness: &Harness) -> bool {
+    wait_until(Duration::from_secs(4), || {
+        let grid = harness.capture();
+        let Some(window) = grid.window_rect("System monitor") else {
+            return false;
+        };
+        let Some(header) = grid.find_text("MEM history (60 s)") else {
+            return false;
+        };
+        sparkline_has_block_bars(&grid, window, header.1)
+    })
+}
+
 #[test]
 #[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
 fn scenario_13_system_monitor_resize_widens_chart() {
@@ -1705,6 +1772,11 @@ fn scenario_13_system_monitor_resize_widens_chart() {
         "MEM sparkline title did not render"
     );
 
+    assert!(
+        wait_for_sparkline_bars(&harness),
+        "the MEM sparkline must render vertical block bars below its header"
+    );
+
     let grid = harness.capture();
     let before = grid
         .window_rect("System monitor")
@@ -1715,6 +1787,10 @@ fn scenario_13_system_monitor_resize_widens_chart() {
         "chart is not drawn with horizontal axes/threshold rules before the resize: \
          ({before_count}, {before_last_x})"
     );
+
+    // The x range is a time axis: widening the window must add columns (finer
+    // buckets), not stretch the samples across a wider span.
+    assert_time_axis_has_no_bar_gaps(&grid, before, "before the resize");
 
     // Grow 12 columns to the right via the bottom-right resize grip, exactly
     // like scenario 8.
@@ -1741,18 +1817,67 @@ fn scenario_13_system_monitor_resize_widens_chart() {
          after ({after_count}, {after_last_x})"
     );
 
-    // Vertical phase: a fixed-height view anchored to the bottom must grow on
-    // both Y axes. With only LO_Y the sparkline would collapse to height 0 and
-    // vanish from the capture. The window starts at its 16-row minimum size and
-    // the drag is clamped by the desktop bottom, so four extra rows are all the
-    // available room.
+    // Widening increases the resolution: same x range, more columns, and no
+    // blank column inside the plotted range.
+    assert_time_axis_has_no_bar_gaps(&grid, after, "after the resize");
+
+    println!(
+        "scenario 13: chart rules widened from ({before_count}, {before_last_x}) to \
+         ({after_count}, {after_last_x}); window {before:?} -> {after:?}"
+    );
+}
+
+/// Asserts the monitor keeps its 0 s..60 s time axis and draws every bar
+/// column inside the plotted range, with no gap.
+fn assert_time_axis_has_no_bar_gaps(grid: &Grid, window: Rect80, when: &str) {
+    assert!(
+        time_label_row(grid, window).is_some(),
+        "the 0 s..60 s time axis labels are missing {when}"
+    );
+    let (_, header_row) = grid
+        .find_text("MEM history (60 s)")
+        .unwrap_or_else(|| panic!("MEM sparkline header missing {when}"));
+    let blanks = blank_bar_columns(grid, window, header_row);
+    assert!(
+        blanks.is_empty(),
+        "blank bar columns inside the plotted range {when}: {blanks:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 13b — a fixed-height sparkline pinned to the bottom grows downwards (#44)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_13b_system_monitor_sparkline_grows_to_bottom() {
+    let Some(harness) = Harness::start_with_monitor() else {
+        return;
+    };
+    assert!(
+        harness.wait_for_text("MEM history (60 s)", REACTION_TIMEOUT),
+        "MEM sparkline title did not render"
+    );
+    assert!(
+        wait_for_sparkline_bars(&harness),
+        "the MEM sparkline must render vertical block bars below its header"
+    );
+
+    // A fixed-height view anchored to the bottom must grow on both Y axes. With
+    // only LO_Y the sparkline would collapse to height 0 and vanish from the
+    // capture. The window starts at its 16-row minimum size and the drag is
+    // clamped by the desktop bottom, so four extra rows are all the room.
+    let grid = harness.capture();
+    let before = grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found");
     let before_spark = grid
         .find_text("MEM history (60 s)")
         .expect("sparkline header before resize");
 
     harness.drag(
-        (after.right(), after.bottom()),
-        (after.right(), after.bottom() + 6),
+        (before.right(), before.bottom()),
+        (before.right(), before.bottom() + 6),
         4,
     );
     std::thread::sleep(Duration::from_millis(250));
@@ -1762,8 +1887,8 @@ fn scenario_13_system_monitor_resize_widens_chart() {
         .window_rect("System monitor")
         .expect("System monitor frame not found after vertical resize");
     assert!(
-        taller.height >= after.height + 4,
-        "window did not grow taller: before {after:?}, after {taller:?}"
+        taller.height >= before.height + 4,
+        "window did not grow taller: before {before:?}, after {taller:?}"
     );
 
     let after_spark = grid
@@ -1782,7 +1907,6 @@ fn scenario_13_system_monitor_resize_widens_chart() {
         "chart was overdrawn by the sparkline after a vertical resize: widest rule row \
          above the sparkline has only {above_count} cells ({above_last_x})"
     );
-
     assert!(
         after_spark.1 + 4 <= taller.bottom(),
         "the four sparkline rows are not pinned to the bottom: header row {}, window bottom {}",
@@ -1791,10 +1915,8 @@ fn scenario_13_system_monitor_resize_widens_chart() {
     );
 
     println!(
-        "scenario 13: chart rules widened from ({before_count}, {before_last_x}) to \
-         ({after_count}, {after_last_x}); window {before:?} -> {after:?}; \
-         height {} -> {}; sparkline row {} -> {}",
-        after.height, taller.height, before_spark.1, after_spark.1
+        "scenario 13b: window height {} -> {}; sparkline row {} -> {}",
+        before.height, taller.height, before_spark.1, after_spark.1
     );
 }
 

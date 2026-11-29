@@ -30,7 +30,7 @@ use std::io;
 use std::time::{Duration, Instant};
 use turbo_tui::canvas::CellCanvas;
 use turbo_tui::core::{Link, LinkTarget, Modifier, Rect};
-use turbo_tui::data::{DataUpdate, GaugeSpec, Point, Series, Severity, Threshold};
+use turbo_tui::data::{DataUpdate, GaugeSpec, Point, Series, Severity, SparkStyle, Threshold};
 use turbo_tui::terminal::Terminal;
 use turbo_tui::view::Event;
 use turbo_tui::{
@@ -127,16 +127,19 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
     // is drawn; sleeping the remaining budget keeps the frame rate at ~60 fps
     // so a fast drag neither trails the cursor nor hammers the terminal.
     let frame_budget = Duration::from_millis(16);
-    let sample_interval = Duration::from_secs(1);
     let mut last_sample = Instant::now();
     let mut sampler = SystemSampler::new();
 
     loop {
-        // Sample /proc once per second and dispatch the data events. The data
-        // widgets mark only their own rectangles dirty, so this repaint does not
-        // redraw unrelated windows.
+        // Sample /proc at the rate the monitor widgets ask for (bounded to
+        // 100 ms..1 s). A wider window reports a smaller x step per column, so
+        // the same 60 s timeline gains samples instead of stretched ones. The
+        // data widgets mark only their own rectangles dirty, so this repaint
+        // does not redraw unrelated windows.
+        let sample_interval = monitor_sample_interval(&app);
         if last_sample.elapsed() >= sample_interval {
             last_sample = Instant::now();
+            sampler.set_interval(sample_interval);
             sampler.sample(&mut app);
             terminal.set_cursor_style(app.cursor_style());
             terminal.draw(|buf| app.draw(&mut CellCanvas::new(buf)))?;
@@ -445,12 +448,42 @@ fn add_demo_windows(app: &mut Application) {
     }
 }
 
-/// Seconds of history kept per metric (the demo samples once per second).
-const HISTORY_LEN: usize = 60;
+/// Seconds of history kept per metric (the timeline the monitor plots).
+const HISTORY_SECONDS: f64 = 60.0;
+
+/// Sampling interval requested by the monitor charts, bounded to 100 ms..1 s.
+///
+/// The line chart reports its current resolution: `x_step` is the x range the
+/// widget shows divided by its plot columns. Sampling at that rate makes a
+/// wider window show a finer timeline over the same 60 s instead of spreading
+/// the same samples across more columns. The MEM sparkline follows the same
+/// rate; it has no axis gutter, so its columns can only be coarser than
+/// requested, never starving.
+fn monitor_sample_interval(app: &Application) -> Duration {
+    let step = app
+        .desktop()
+        .windows()
+        .children()
+        .iter()
+        .filter_map(|view| view.as_any().downcast_ref::<Window>())
+        .find(|window| window.title() == "System monitor")
+        .and_then(|window| {
+            window
+                .interior()
+                .children()
+                .iter()
+                .find_map(|view| view.as_any().downcast_ref::<LineChart>())
+        })
+        .and_then(LineChart::resolution)
+        .map_or(1.0, |resolution| resolution.x_step);
+    Duration::from_secs_f64(step.clamp(0.1, 1.0))
+}
 
 /// Live CPU/memory sampler backed by `/proc` (no extra dependency).
 struct SystemSampler {
     last_cpu: Option<(u64, u64)>,
+    /// Sampling interval the histories are mapped to.
+    interval: Duration,
     /// Rolling CPU utilisation history in percent, newest at the back.
     cpu: VecDeque<f64>,
     /// Rolling memory usage history in percent, newest at the back.
@@ -459,15 +492,35 @@ struct SystemSampler {
 
 impl SystemSampler {
     fn new() -> Self {
+        let interval = Duration::from_secs(1);
+        let capacity = history_capacity(interval);
         Self {
             last_cpu: read_cpu_times(),
-            cpu: VecDeque::with_capacity(HISTORY_LEN),
-            mem: VecDeque::with_capacity(HISTORY_LEN),
+            interval,
+            cpu: VecDeque::with_capacity(capacity),
+            mem: VecDeque::with_capacity(capacity),
+        }
+    }
+
+    /// Follows the resolution the widgets ask for, trimming old samples so the
+    /// history still covers [`HISTORY_SECONDS`].
+    fn set_interval(&mut self, interval: Duration) {
+        if interval == self.interval {
+            return;
+        }
+        self.interval = interval;
+        let capacity = history_capacity(interval);
+        for history in [&mut self.cpu, &mut self.mem] {
+            while history.len() > capacity {
+                history.pop_front();
+            }
         }
     }
 
     /// Reads `/proc/stat` + `/proc/meminfo` and dispatches data events.
     fn sample(&mut self, app: &mut Application) {
+        let step = self.interval.as_secs_f64();
+        let capacity = history_capacity(self.interval);
         if let Some(current) = read_cpu_times() {
             if let Some((busy, total)) = self.last_cpu {
                 let d_busy = current.0.saturating_sub(busy);
@@ -475,18 +528,22 @@ impl SystemSampler {
                 if d_total > 0 {
                     #[allow(clippy::cast_precision_loss)]
                     let cpu = (d_busy as f64 / d_total as f64) * 100.0;
-                    push_history(&mut self.cpu, cpu);
+                    push_history(&mut self.cpu, cpu, capacity);
                     dispatch(app, DataUpdate::value("monitor-cpu", cpu));
                     dispatch(
                         app,
-                        DataUpdate::series("monitor-cpu-chart", "CPU", history_points(&self.cpu)),
+                        DataUpdate::series(
+                            "monitor-cpu-chart",
+                            "CPU",
+                            history_points(&self.cpu, step),
+                        ),
                     );
                 }
             }
             self.last_cpu = Some(current);
         }
         if let Some((mem, used_gb, total_gb)) = read_memory_usage() {
-            push_history(&mut self.mem, mem);
+            push_history(&mut self.mem, mem, capacity);
             dispatch(
                 app,
                 DataUpdate::value_detail(
@@ -497,27 +554,34 @@ impl SystemSampler {
             );
             dispatch(
                 app,
-                DataUpdate::series("monitor-mem-spark", "MEM", history_points(&self.mem)),
+                DataUpdate::series("monitor-mem-spark", "MEM", history_points(&self.mem, step)),
             );
         }
     }
 }
 
+/// Samples the rolling history keeps for `interval`, covering 60 s.
+fn history_capacity(interval: Duration) -> usize {
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    let capacity = (HISTORY_SECONDS / interval.as_secs_f64()).floor() as usize + 1;
+    capacity.max(2)
+}
+
 /// Pushes `value` onto a rolling history, dropping the oldest sample at capacity.
-fn push_history(history: &mut VecDeque<f64>, value: f64) {
-    if history.len() == HISTORY_LEN {
+fn push_history(history: &mut VecDeque<f64>, value: f64, capacity: usize) {
+    while history.len() >= capacity {
         history.pop_front();
     }
     history.push_back(value);
 }
 
-/// Maps a rolling history to chart points (`x` is the sample index in seconds).
+/// Maps a rolling history to chart points (`x` is the sample time in seconds).
 #[allow(clippy::cast_precision_loss)]
-fn history_points(history: &VecDeque<f64>) -> Vec<Point> {
+fn history_points(history: &VecDeque<f64>, step: f64) -> Vec<Point> {
     history
         .iter()
         .enumerate()
-        .map(|(index, &value)| Point::new(index as f64, value))
+        .map(|(index, &value)| Point::new(index as f64 * step, value))
         .collect()
 }
 
@@ -582,7 +646,8 @@ fn read_memory_usage() -> Option<(f64, f64, f64)> {
 /// height (`GROW_HI_X|GROW_HI_Y`), and the four-row sparkline grows in width and
 /// is pinned to the bottom with a fixed height (`GROW_HI_X|GROW_LO_Y|GROW_HI_Y`;
 /// `GROW_LO_Y` alone would shrink the height). The sparkline is tall enough for
-/// a braille band, so its trend uses the height as vertical resolution. The
+/// a multi-row bar band, so its trend uses the height as vertical resolution
+/// (stacked eighth-block bars). The
 /// minimum size keeps the full content height, so the layout cannot be squeezed
 /// into an overlap.
 fn add_monitor_window(app: &mut Application) {
@@ -616,6 +681,7 @@ fn add_monitor_window(app: &mut Application) {
     ));
     window.add(Box::new(
         Sparkline::new(Rect::new(1, 10, 49, 4))
+            .with_style(SparkStyle::Bars)
             .with_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_LO_Y | GrowMode::GROW_HI_Y)
             .with_data_key("monitor-mem-spark")
             .with_title("MEM history (60 s)")

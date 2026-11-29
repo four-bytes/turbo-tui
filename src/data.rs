@@ -13,6 +13,8 @@
 //!
 //! [`Canvas::draw_chart`]: crate::canvas::Canvas::draw_chart
 
+use crate::core::Rect;
+
 /// One sample in data units.
 ///
 /// `x` is the position along the horizontal axis (time or category index),
@@ -130,8 +132,22 @@ pub enum ChartKind {
     Line,
     /// Block bars per sample.
     Bars,
-    /// A single-row block sparkline without axes.
+    /// A block sparkline without axes: one block row per series, a multi-row band when taller.
     Sparkline,
+}
+
+/// How a multi-row sparkline uses its extra height.
+///
+/// A sparkline only one row per series always draws eighth blocks, whichever
+/// style is selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SparkStyle {
+    /// Stacked vertical bars: full blocks from the bottom plus one partial top
+    /// cell from the eighth blocks, eight levels per row.
+    #[default]
+    Bars,
+    /// Braille polyline band (2 × 4 dots per cell).
+    Line,
 }
 
 /// Everything a chart needs to render, independent of the renderer.
@@ -157,6 +173,8 @@ pub struct ChartSpec {
     pub show_legend: bool,
     /// Threshold lines and their severities.
     pub thresholds: Vec<Threshold>,
+    /// How a multi-row sparkline fills its band; ignored by other kinds.
+    pub spark_style: SparkStyle,
 }
 
 impl ChartSpec {
@@ -242,6 +260,13 @@ impl ChartSpec {
         self
     }
 
+    /// Selects the multi-row sparkline style (Builder Lite).
+    #[must_use]
+    pub fn with_spark_style(mut self, style: SparkStyle) -> Self {
+        self.spark_style = style;
+        self
+    }
+
     /// Effective x range: explicit range, or the sample extent.
     ///
     /// Returns `None` when there is no sample to derive a range from.
@@ -285,6 +310,113 @@ impl ChartSpec {
     pub fn severity_at(&self, value: f64) -> Option<Severity> {
         severity_at(&self.thresholds, value)
     }
+
+    /// The area left for the plot frame after the title and legend rows.
+    ///
+    /// Mirrors the cell renderer's layout, so [`Self::plot_columns`] and
+    /// [`Self::resolution`] report the same column count the renderer uses.
+    #[must_use]
+    pub fn inner_area(&self, bounds: Rect) -> Rect {
+        let mut inner = self.area_below_title(bounds);
+        if self.has_legend_row(inner) {
+            inner.height -= 1;
+        }
+        inner
+    }
+
+    /// Whether a title row is reserved above the plot.
+    pub(crate) fn has_title_row(&self, bounds: Rect) -> bool {
+        !self.title.is_empty() && bounds.height >= 2
+    }
+
+    /// The area below the title row, if one is reserved.
+    pub(crate) fn area_below_title(&self, bounds: Rect) -> Rect {
+        if self.has_title_row(bounds) {
+            Rect::new(bounds.x, bounds.y + 1, bounds.width, bounds.height - 1)
+        } else {
+            bounds
+        }
+    }
+
+    /// The legend row, when the renderer draws one.
+    pub(crate) fn legend_row(&self, bounds: Rect) -> Option<u16> {
+        let after_title = self.area_below_title(bounds);
+        (self.inner_area(bounds).height < after_title.height)
+            .then(|| after_title.bottom().saturating_sub(1))
+    }
+
+    /// Whether a legend row is reserved below the plot.
+    pub(crate) fn has_legend_row(&self, inner: Rect) -> bool {
+        self.show_legend
+            && inner.height >= 4
+            && self.series.iter().any(|series| !series.label.is_empty())
+    }
+
+    /// Width of the y-axis label gutter inside `inner`, zero when axes are off.
+    #[must_use]
+    pub fn axis_gutter(&self, inner: Rect) -> u16 {
+        if !self.show_axes || inner.width < 8 || inner.height < 4 {
+            return 0;
+        }
+        #[allow(clippy::cast_possible_truncation)]
+        let label_width = self.y_bounds().map_or(0, |(min, max)| {
+            [format_value(max, &self.unit), format_value(min, &self.unit)]
+                .iter()
+                .map(|label| label.len() as u16)
+                .max()
+                .unwrap_or(0)
+        });
+        (label_width + 2).max(3).min(inner.width / 3)
+    }
+
+    /// Number of plot columns a widget with `bounds` maps the x range onto.
+    ///
+    /// The x range is divided into this many time buckets; widening the widget
+    /// adds columns (resolution) instead of stretching the same samples.
+    #[must_use]
+    pub fn plot_columns(&self, bounds: Rect) -> u16 {
+        let inner = self.inner_area(bounds);
+        inner.width.saturating_sub(self.axis_gutter(inner))
+    }
+
+    /// Resolution hint for a producer: columns and the x step per column.
+    ///
+    /// The bucket-per-column mapping is used by the `LineChart` and `Sparkline`
+    /// renderers. Derive the sampling rate from this (`x_step`) so a producer
+    /// feeds about one sample per column. Recomputed from `bounds` on every
+    /// call, so it follows a resize. Returns `None` when there is no x range
+    /// yet.
+    #[must_use]
+    pub fn resolution(&self, bounds: Rect) -> Option<ChartResolution> {
+        let x_range = self.x_bounds()?;
+        let columns = self.plot_columns(bounds);
+        let span = x_range.1 - x_range.0;
+        let x_step = if columns == 0 || span <= 0.0 {
+            0.0
+        } else {
+            span / f64::from(columns)
+        };
+        Some(ChartResolution {
+            columns,
+            x_step,
+            x_range,
+        })
+    }
+}
+
+/// Resolution of the x axis for a chart drawn at a given size.
+///
+/// The x range is divided into [`columns`](Self::columns) time buckets; several
+/// samples that fall into one bucket are aggregated, and a bucket without a
+/// sample holds the previous value, so the plotted range never opens a gap.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChartResolution {
+    /// Plot columns the x range is divided into.
+    pub columns: u16,
+    /// x units covered by one column; `0.0` when the range is unknown.
+    pub x_step: f64,
+    /// The x range mapped onto the columns.
+    pub x_range: (f64, f64),
 }
 
 /// How a [`GaugeSpec`] is drawn.
@@ -595,6 +727,17 @@ mod tests {
         assert_eq!(ChartSpec::bars().kind, ChartKind::Bars);
         assert_eq!(ChartSpec::sparkline().kind, ChartKind::Sparkline);
         assert!(!ChartSpec::sparkline().show_axes);
+    }
+
+    #[test]
+    fn test_chart_spec_sparkline_defaults_to_bar_style() {
+        assert_eq!(ChartSpec::sparkline().spark_style, SparkStyle::Bars);
+        assert_eq!(
+            ChartSpec::sparkline()
+                .with_spark_style(SparkStyle::Line)
+                .spark_style,
+            SparkStyle::Line
+        );
     }
 
     #[test]

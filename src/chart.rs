@@ -51,6 +51,11 @@ impl ChartCore {
         &mut self.spec
     }
 
+    /// Resolution hint at the widget's current bounds.
+    pub(crate) fn resolution(&self) -> Option<crate::data::ChartResolution> {
+        self.spec.resolution(self.base.bounds())
+    }
+
     pub(crate) fn set_series(&mut self, series: Vec<Series>) {
         self.spec.series = series;
         self.base.mark_dirty();
@@ -297,6 +302,20 @@ macro_rules! define_chart_widget {
             #[must_use]
             pub fn data_key(&self) -> &str {
                 self.core.data_key()
+            }
+
+            /// Resolution hint for a producer at the current widget size.
+            ///
+            /// Returns the plot [`columns`](crate::data::ChartResolution::columns)
+            /// the x range is divided into and the
+            /// [`x_step`](crate::data::ChartResolution::x_step) per column. Both
+            /// derive from the current bounds, so they follow a resize. Sampling
+            /// about once per `x_step` gives every column one sample; sparse data
+            /// is held and dense data is aggregated, so the plotted range never
+            /// opens a gap.
+            #[must_use]
+            pub fn resolution(&self) -> Option<$crate::data::ChartResolution> {
+                self.core.resolution()
             }
 
             /// Returns the series.

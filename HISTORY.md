@@ -17,6 +17,7 @@
 - The ListBox embedded scrollbar now reuses the shared `ScrollBar` (hover, active/inactive styling, arrows, track paging and thumb drag) instead of a hand-drawn bar (Issue #77)
 
 ### Changed
+- Chart time axis (#88): `Sparkline` (bars and braille line) and `LineChart` now map the x range onto one time bucket per plot column instead of spreading the samples with `(width - 1)`, so widening a widget raises the resolution instead of stretching the time axis and opening gaps between bars. Samples that share a column are aggregated (max for bars, mean for lines), sparse columns hold the previous value, and columns before the first/after the last sample stay empty, so the plotted range never has a hole. New `ChartResolution` / `ChartSpec::resolution(bounds)` / widget `resolution()` report the column count and x step per column and follow a resize; the demo's System monitor samples at that step (bounded 100 ms..1 s) with a 60 s history, and e2e scenario 13 asserts the 0 s..60 s labels survive the resize with no blank bar column inside the range (Issue #88)
 - `GadgetState` is now exactly `Normal`/`Hover`/`Pressed`, aligned 1:1 with `foursix-look`; window focus and drag moved onto `FrameSpec.active`/`FrameSpec.dragging` and the cell look folds them back into the inactive and drag-time pens. `FrameSpec` gained `scrollbars: FrameScrollbars`. Cell output stays byte-identical and no dependency on the private look crate was added (Issue #51)
 
 ### Fixed

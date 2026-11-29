@@ -211,6 +211,8 @@ Semantic primitives have cell-based default implementations that reproduce the h
 
 `data.rs` holds the neutral `ChartSpec` and `GaugeSpec`; the data widgets (`LineChart`, `BarChart`, `Sparkline`, `Gauge`) only route `EventKind::Data` updates and mark their own rectangle dirty. Drawing goes through the semantic `Canvas::draw_chart` / `Canvas::draw_gauge` defaults in `chart_text.rs`, so a pixel or web canvas can replace the cell output without touching the widgets. Chart pens (`chart_axis/grid/label/series/warning/critical/gauge_track`) come from the theme.
 
+The x range maps onto **one time bucket per plot column** for `LineChart` and `Sparkline`, never onto `width - 1` sample slots: widening a widget adds columns (resolution) instead of stretching the samples across the plot. `chart_text::bucket_columns` puts every sample into the bucket of its column and aggregates samples that share one (max for bars, mean for lines); `hold_previous` fills buckets between the first and the last sample with the previous value, and buckets before the first / after the last stay empty. `ChartSpec::plot_columns` / `ChartSpec::resolution(bounds)` (exposed on the widgets as `resolution()`) report the column count and x step per column, so a producer can sample at `x_range / columns` and follow a resize. `BarChart` still lays out one slot per sample.
+
 A sparkline is one block row per series; a taller widget gives each series its own bottom-aligned band, and `ChartSpec::spark_style` selects how the band is filled:
 
 - `SparkStyle::Bars` (default) — stacked vertical bars: `█` from the bottom plus one partial top cell from `▁▂▃▄▅▆▇`, eight levels per row (four rows = 32 levels).

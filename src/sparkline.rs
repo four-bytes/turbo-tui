@@ -1,15 +1,19 @@
 //! `Sparkline` — compact block trend, one block row per series.
 //!
-//! No axes and no legend: one cell per x position with a partial block for the
-//! value, coloured by threshold severity. When the widget is taller than one
-//! row per series, every series gets a bottom-aligned multi-row band. By
-//! default the band is drawn as stacked vertical bars: full blocks `█` from the
-//! bottom plus one partial top cell from the eighth blocks `▁▂▃▄▅▆▇`, which
-//! gives eight levels per row (four rows = 32 levels). [`SparkStyle::Line`]
-//! switches the band to the braille polyline (2 × 4 dots per cell). One-row
-//! sparklines draw eighth blocks in either style. The same
-//! [`ChartSpec`](crate::data::ChartSpec) that drives a full chart drives a
-//! sparkline, so a widget can switch kind without changing the producer.
+//! No axes and no legend: the x range is divided into one time bucket per
+//! column, so widening the widget raises the resolution instead of stretching
+//! the samples. Several samples in a bucket keep the tallest value; a column
+//! without a sample holds the previous one, so the plotted range never opens a
+//! gap. [`Sparkline::resolution`] reports the columns and the x step per column
+//! for a producer. When the widget is taller than one row per series, every
+//! series gets a bottom-aligned multi-row band. By default the band is drawn as
+//! stacked vertical bars: full blocks `█` from the bottom plus one partial top
+//! cell from the eighth blocks `▁▂▃▄▅▆▇`, which gives eight levels per row (four
+//! rows = 32 levels). [`SparkStyle::Line`] switches the band to the braille
+//! polyline (2 × 4 dots per cell). One-row sparklines draw eighth blocks in
+//! either style. The same [`ChartSpec`](crate::data::ChartSpec) that drives a
+//! full chart drives a sparkline, so a widget can switch kind without changing
+//! the producer.
 //!
 //! # Example
 //!
@@ -123,7 +127,32 @@ mod tests {
                 Point::new(3.0, 8.0),
             ])]);
         let rows = render(&spark, Rect::new(0, 0, 12, 1));
-        assert_eq!(rows, vec!["▁   ▄  ▂   ▆"]);
+        assert_eq!(rows, vec!["▁▁▁▁▄▄▄▄▂▂▂▆"]);
+    }
+
+    #[test]
+    fn test_sparkline_resolution_follows_resize() {
+        let mut spark = Sparkline::new(Rect::new(0, 0, 20, 3))
+            .with_x_range(0.0, 60.0)
+            .with_series(vec![
+                Series::new("mem").with_points(vec![Point::new(0.0, 1.0)])
+            ]);
+        let before = spark.resolution().expect("resolution with an x range");
+        assert_eq!(before.columns, 20);
+        assert!((before.x_step - 3.0).abs() < f64::EPSILON);
+        assert_eq!(before.x_range, (0.0, 60.0));
+
+        spark.set_bounds(Rect::new(0, 0, 60, 3));
+        let after = spark.resolution().expect("resolution after resize");
+        assert_eq!(after.columns, 60, "widening adds columns, not x range");
+        assert!((after.x_step - 1.0).abs() < 1e-9);
+        assert_eq!(after.x_range, before.x_range, "the time axis is unchanged");
+    }
+
+    #[test]
+    fn test_sparkline_resolution_without_x_range_is_none() {
+        let spark = Sparkline::new(Rect::new(0, 0, 20, 1));
+        assert!(spark.resolution().is_none());
     }
 
     #[test]
@@ -160,7 +189,7 @@ mod tests {
                 Point::new(7.0, 0.3125), // level 1: ▁
             ])]);
         let rows = render(&spark, Rect::new(0, 0, 8, 4));
-        assert_eq!(rows, vec!["    █   ", "   ▄█   ", "   ██▄  ", "▁▄████ ▁"]);
+        assert_eq!(rows, vec!["    █   ", "   ▄█   ", "   ██▄▄ ", "▁▄█████▁"]);
     }
 
     #[test]

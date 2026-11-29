@@ -92,29 +92,22 @@ pub(crate) fn draw_chart<C: Canvas + ?Sized>(
     }
 
     let pens = Pens::current();
-    let mut inner = rect;
+    let inner = spec.inner_area(rect);
 
-    if !spec.title.is_empty() && inner.height >= 2 {
+    if spec.has_title_row(rect) {
+        let title_row = Rect::new(rect.x, rect.y, rect.width, 1);
         put_clamped(
             canvas,
-            inner.x,
-            inner.y,
+            rect.x,
+            rect.y,
             &spec.title,
             pens.label,
-            inner,
+            title_row,
             area,
         );
-        inner = Rect::new(inner.x, inner.y + 1, inner.width, inner.height - 1);
     }
 
-    let mut legend_row = None;
-    if spec.show_legend
-        && inner.height >= 4
-        && spec.series.iter().any(|series| !series.label.is_empty())
-    {
-        legend_row = Some(inner.bottom().saturating_sub(1));
-        inner.height = inner.height.saturating_sub(1);
-    }
+    let legend_row = spec.legend_row(rect);
 
     let x_bounds = spec.x_bounds();
     let y_bounds = spec.y_bounds();
@@ -123,16 +116,7 @@ pub(crate) fn draw_chart<C: Canvas + ?Sized>(
     let mut x_label_row = None;
     let axes = spec.show_axes && inner.width >= 8 && inner.height >= 4;
     if axes {
-        let y_labels = y_bounds
-            .map(|(min, max)| vec![format_value(max, &spec.unit), format_value(min, &spec.unit)])
-            .unwrap_or_default();
-        #[allow(clippy::cast_possible_truncation)]
-        let label_width = y_labels
-            .iter()
-            .map(|label| label.len() as u16)
-            .max()
-            .unwrap_or(0);
-        let gutter = (label_width + 2).max(3).min(inner.width / 3);
+        let gutter = spec.axis_gutter(inner);
         plot = Rect::new(
             inner.x + gutter,
             inner.y,
@@ -326,9 +310,13 @@ fn draw_lines<C: Canvas + ?Sized>(
     for (index, series) in spec.series.iter().enumerate() {
         let mask = &mut masks[index];
         let mut previous: Option<(i32, i32)> = None;
-        for point in &series.points {
-            let sub_x = map_x_sub(point.x, x_bounds, width);
-            let sub_y = map_y_sub(point.y, y_bounds, height);
+        let columns = bucket_columns(series, x_bounds, width, BucketAgg::Mean);
+        for (col, value) in columns.iter().enumerate() {
+            let Some(value) = value else {
+                continue;
+            };
+            let sub_x = bucket_sub_x(col, width);
+            let sub_y = map_y_sub(*value, y_bounds, height);
             match previous {
                 Some((from_x, from_y)) => {
                     bresenham(mask, width, height, from_x, from_y, sub_x, sub_y);
@@ -553,11 +541,7 @@ fn draw_sparkline_row<C: Canvas + ?Sized>(
     clip: Rect,
 ) {
     let span = y_bounds.1 - y_bounds.0;
-    let mut columns: Vec<Option<f64>> = vec![None; width];
-    for point in &series.points {
-        let col = map_column(point.x, x_bounds, width);
-        columns[col] = Some(point.y);
-    }
+    let columns = bucket_columns(series, x_bounds, width, BucketAgg::Max);
     for (col, value) in columns.iter().enumerate() {
         let Some(value) = value else {
             continue;
@@ -606,11 +590,7 @@ fn draw_sparkline_bars<C: Canvas + ?Sized>(
     }
     let span = y_bounds.1 - y_bounds.0;
     let levels = height * 8;
-    let mut columns: Vec<Option<f64>> = vec![None; width];
-    for point in &series.points {
-        let col = map_column(point.x, x_bounds, width);
-        columns[col] = Some(point.y);
-    }
+    let columns = bucket_columns(series, x_bounds, width, BucketAgg::Max);
     for (col, value) in columns.iter().enumerate() {
         let Some(value) = value else {
             continue;
@@ -666,10 +646,14 @@ fn draw_sparkline_band<C: Canvas + ?Sized>(
         vec![0u8; width * height],
     ];
     let mut previous: Option<(i32, i32)> = None;
-    for point in &series.points {
-        let sub_x = map_x_sub(point.x, x_bounds, width);
-        let sub_y = map_y_sub(point.y, y_bounds, height);
-        let class = match spec.severity_at(point.y) {
+    let columns = bucket_columns(series, x_bounds, width, BucketAgg::Mean);
+    for (col, value) in columns.iter().enumerate() {
+        let Some(value) = value else {
+            continue;
+        };
+        let sub_x = bucket_sub_x(col, width);
+        let sub_y = map_y_sub(*value, y_bounds, height);
+        let class = match spec.severity_at(*value) {
             Some(Severity::Critical) => 2,
             Some(Severity::Warning) => 1,
             None => 0,
@@ -979,22 +963,6 @@ fn draw_barometer<C: Canvas + ?Sized>(
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn map_x_sub(value: f64, (min, max): (f64, f64), cells: usize) -> i32 {
-    let span = max - min;
-    if span.abs() <= f64::EPSILON || cells == 0 {
-        return 0;
-    }
-    let sub = (cells * 2).saturating_sub(1);
-    (((value - min) / span) * sub as f64)
-        .round()
-        .clamp(0.0, sub as f64) as i32
-}
-
-#[allow(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss
-)]
 fn map_y_sub(value: f64, (min, max): (f64, f64), cells: usize) -> i32 {
     let span = max - min;
     if span.abs() <= f64::EPSILON || cells == 0 {
@@ -1007,12 +975,26 @@ fn map_y_sub(value: f64, (min, max): (f64, f64), cells: usize) -> i32 {
         .clamp(0.0, sub as f64) as i32
 }
 
+/// How several samples that fall into the same column are combined.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BucketAgg {
+    /// The tallest sample wins (bars).
+    Max,
+    /// Arithmetic mean (lines).
+    Mean,
+}
+
+/// Column index for `value` in `width` time buckets.
+///
+/// The x range is divided into `width` buckets, so widening a widget adds
+/// buckets (resolution) instead of stretching the same samples across the
+/// plot. Values at or beyond the right edge clamp onto the last column.
 #[allow(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss
 )]
-fn map_column(value: f64, (min, max): (f64, f64), width: usize) -> usize {
+fn bucket_index(value: f64, (min, max): (f64, f64), width: usize) -> usize {
     if width == 0 {
         return 0;
     }
@@ -1020,9 +1002,78 @@ fn map_column(value: f64, (min, max): (f64, f64), width: usize) -> usize {
     if span.abs() <= f64::EPSILON {
         return 0;
     }
-    (((value - min) / span) * (width - 1) as f64)
-        .round()
-        .clamp(0.0, (width - 1) as f64) as usize
+    let index = ((value - min) / span * width as f64).floor();
+    if !index.is_finite() {
+        return 0;
+    }
+    index.clamp(0.0, (width - 1) as f64) as usize
+}
+
+/// Aggregates a series into one value per column.
+///
+/// Every column inside the data range gets a value: samples sharing a column
+/// are combined by `agg`, and a column without a sample holds the previous
+/// value. Columns before the first and after the last sample stay empty, so
+/// the trend never invents data outside the measured range.
+fn bucket_columns(
+    series: &Series,
+    x_bounds: (f64, f64),
+    width: usize,
+    agg: BucketAgg,
+) -> Vec<Option<f64>> {
+    let mut columns = vec![None; width];
+    if width == 0 {
+        return columns;
+    }
+    let mut counts = vec![0_u32; width];
+    for point in &series.points {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            continue;
+        }
+        let col = bucket_index(point.x, x_bounds, width);
+        columns[col] = Some(match (agg, columns[col]) {
+            (BucketAgg::Max, Some(current)) => current.max(point.y),
+            (BucketAgg::Mean, Some(sum)) => sum + point.y,
+            (_, None) => point.y,
+        });
+        counts[col] += 1;
+    }
+    if agg == BucketAgg::Mean {
+        for (value, &count) in columns.iter_mut().zip(&counts) {
+            if let Some(sum) = value {
+                if count > 1 {
+                    #[allow(clippy::cast_precision_loss)]
+                    {
+                        *sum /= f64::from(count);
+                    }
+                }
+            }
+        }
+    }
+    hold_previous(&mut columns);
+    columns
+}
+
+/// Fills empty columns between the first and the last sample by holding the
+/// previous value; empty columns before the first and after the last stay
+/// empty.
+fn hold_previous(columns: &mut [Option<f64>]) {
+    let Some(last) = columns.iter().rposition(Option::is_some) else {
+        return;
+    };
+    let mut previous = None;
+    for value in &mut columns[..=last] {
+        match *value {
+            Some(current) => previous = Some(current),
+            None => *value = previous,
+        }
+    }
+}
+
+/// Dot column for a bucket: the middle of its two braille sub-columns.
+#[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+fn bucket_sub_x(col: usize, width: usize) -> i32 {
+    (col * 2 + 1).min(width * 2 - 1) as i32
 }
 
 fn set_dot(mask: &mut [u8], width: usize, height: usize, x: i32, y: i32) {
@@ -1200,21 +1251,66 @@ mod tests {
     }
 
     #[test]
-    fn test_map_x_sub_endpoints() {
-        assert_eq!(map_x_sub(0.0, (0.0, 10.0), 5), 0);
-        assert_eq!(map_x_sub(10.0, (0.0, 10.0), 5), 9);
-    }
-
-    #[test]
     fn test_map_y_sub_inverts_axis() {
         assert_eq!(map_y_sub(0.0, (0.0, 10.0), 2), 7);
         assert_eq!(map_y_sub(10.0, (0.0, 10.0), 2), 0);
     }
 
     #[test]
-    fn test_map_column_clamps() {
-        assert_eq!(map_column(-5.0, (0.0, 10.0), 4), 0);
-        assert_eq!(map_column(50.0, (0.0, 10.0), 4), 3);
+    fn test_bucket_index_uses_width_buckets_and_clamps() {
+        assert_eq!(bucket_index(0.0, (0.0, 10.0), 5), 0);
+        assert_eq!(bucket_index(4.0, (0.0, 10.0), 5), 2);
+        assert_eq!(bucket_index(9.99, (0.0, 10.0), 5), 4);
+        assert_eq!(bucket_index(10.0, (0.0, 10.0), 5), 4);
+        assert_eq!(bucket_index(-5.0, (0.0, 10.0), 4), 0);
+        assert_eq!(bucket_index(50.0, (0.0, 10.0), 4), 3);
+    }
+
+    #[test]
+    fn test_bucket_columns_aggregate_bars_by_max() {
+        let series = Series::new("s").with_points(vec![
+            Point::new(0.1, 1.0),
+            Point::new(0.2, 4.0),
+            Point::new(0.9, 2.0),
+        ]);
+        let columns = bucket_columns(&series, (0.0, 10.0), 5, BucketAgg::Max);
+        assert_eq!(
+            columns[0],
+            Some(4.0),
+            "bars keep the tallest sample per bucket"
+        );
+        assert!(
+            columns[1..].iter().all(Option::is_none),
+            "no data after the last sample: {columns:?}"
+        );
+    }
+
+    #[test]
+    fn test_bucket_columns_aggregate_lines_by_mean_and_hold() {
+        let series = Series::new("s").with_points(vec![
+            Point::new(0.0, 10.0),
+            Point::new(0.5, 20.0),
+            Point::new(5.0, 30.0),
+        ]);
+        let columns = bucket_columns(&series, (0.0, 10.0), 10, BucketAgg::Mean);
+        assert_eq!(columns[0], Some(15.0), "lines average samples per bucket");
+        assert_eq!(
+            columns[4],
+            Some(15.0),
+            "sparse columns hold the previous sample"
+        );
+        assert_eq!(columns[5], Some(30.0));
+        assert!(
+            columns[6..].iter().all(Option::is_none),
+            "no data after the last sample: {columns:?}"
+        );
+    }
+
+    #[test]
+    fn test_hold_previous_stays_inside_data_range() {
+        let mut columns = vec![None, Some(1.0), None, Some(3.0), None];
+        hold_previous(&mut columns);
+        assert_eq!(columns, vec![None, Some(1.0), Some(1.0), Some(3.0), None]);
     }
 
     #[test]
@@ -1277,7 +1373,34 @@ mod tests {
                 Point::new(3.0, 8.0),
             ])]);
         let rows = render_chart(&spec, Rect::new(0, 0, 12, 1));
-        assert_eq!(rows, vec!["▁   ▄  ▂   ▆"]);
+        assert_eq!(rows, vec!["▁▁▁▁▄▄▄▄▂▂▂▆"]);
+    }
+
+    #[test]
+    fn test_sparkline_widening_keeps_range_and_fills_columns() {
+        let spec = ChartSpec::sparkline()
+            .with_x_range(0.0, 60.0)
+            .with_y_range(0.0, 100.0)
+            .with_series(vec![
+                Series::new("MEM").with_points(vec![Point::new(0.0, 40.0), Point::new(5.0, 60.0)])
+            ]);
+        for width in [20_u16, 48, 80] {
+            let area = Rect::new(0, 0, width, 3);
+            let rows = render_chart(&spec, area);
+            let bottom = rows.last().expect("bottom row");
+            let drawn: Vec<usize> = bottom
+                .chars()
+                .enumerate()
+                .filter(|(_, glyph)| *glyph != ' ')
+                .map(|(col, _)| col)
+                .collect();
+            let last = bucket_index(5.0, (0.0, 60.0), usize::from(width));
+            assert_eq!(
+                drawn,
+                (0..=last).collect::<Vec<_>>(),
+                "width {width}: every column inside the data range is drawn: {bottom:?}"
+            );
+        }
     }
 
     #[test]
@@ -1317,6 +1440,59 @@ mod tests {
         let labels = &rows[6];
         assert!(labels.contains("0 s"), "min x label with unit: {labels:?}");
         assert!(labels.contains("60 s"), "max x label with unit: {labels:?}");
+    }
+
+    #[test]
+    fn test_plot_columns_matches_rendered_axis_width() {
+        let spec = ChartSpec::line()
+            .with_unit("%")
+            .with_y_range(0.0, 100.0)
+            .with_series(vec![
+                Series::new("t").with_points(vec![Point::new(0.0, 10.0), Point::new(60.0, 90.0)])
+            ]);
+        let area = Rect::new(0, 0, 40, 8);
+        let rows = render_chart(&spec, area);
+        let axis = &rows[6];
+        let drawn = axis.chars().filter(|c| matches!(c, '─' | '└')).count();
+        assert_eq!(
+            drawn,
+            usize::from(spec.plot_columns(area)) + 1,
+            "plot_columns must match the rendered axis width: {axis:?}"
+        );
+    }
+
+    #[test]
+    fn test_line_chart_sparse_samples_fill_every_column_in_range() {
+        let spec = ChartSpec::line()
+            .with_x_range(0.0, 60.0)
+            .with_y_range(0.0, 100.0)
+            .with_series(vec![
+                Series::new("t").with_points(vec![Point::new(0.0, 20.0), Point::new(6.0, 60.0)])
+            ]);
+        let area = Rect::new(0, 0, 40, 8);
+        let rows = render_chart(&spec, area);
+        let columns = usize::from(spec.plot_columns(area));
+        let gutter = usize::from(area.width) - columns;
+        let last = bucket_index(6.0, (0.0, 60.0), columns);
+        let plot_rows = &rows[..6];
+        for col in 0..=last {
+            assert!(
+                plot_rows.iter().any(|row| row
+                    .chars()
+                    .nth(gutter + col)
+                    .is_some_and(|glyph| glyph != ' ')),
+                "column {col} inside the data range is empty: {rows:?}"
+            );
+        }
+        for col in (last + 1)..columns {
+            assert!(
+                plot_rows.iter().all(|row| row
+                    .chars()
+                    .nth(gutter + col)
+                    .is_some_and(|glyph| glyph == ' ')),
+                "column {col} after the last sample must stay empty: {rows:?}"
+            );
+        }
     }
 
     #[test]

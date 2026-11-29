@@ -1,5 +1,11 @@
 //! `LineChart` — multiple series drawn as braille polylines with axes.
 //!
+//! The x range is divided into one time bucket per plot column, so widening the
+//! widget raises the resolution instead of stretching the samples. Several
+//! samples in a bucket are averaged; a column without a sample holds the
+//! previous value, so the plotted range never opens a gap. [`LineChart::resolution`]
+//! reports the columns and the x step per column for a producer.
+//!
 //! The widget carries data, not characters: it hands its
 //! [`ChartSpec`](crate::data::ChartSpec) to [`Canvas::draw_chart`], whose
 //! default implementation renders braille dots (2 × 4 per cell). A pixel or
@@ -187,6 +193,51 @@ mod tests {
     }
 
     #[test]
+    fn test_line_chart_resolution_follows_resize_and_keeps_x_range() {
+        let mut chart = LineChart::new(Rect::new(0, 0, 40, 8))
+            .with_x_range(0.0, 60.0)
+            .with_y_range(0.0, 100.0)
+            .with_unit("%")
+            .with_series(vec![
+                Series::new("cpu").with_points(vec![Point::new(0.0, 1.0)])
+            ]);
+        let before = chart.resolution().expect("resolution with an x range");
+        assert_eq!(before.x_range, (0.0, 60.0));
+        assert_eq!(
+            before.columns,
+            chart.spec().plot_columns(Rect::new(0, 0, 40, 8))
+        );
+        assert!(before.columns < 40, "the y-axis gutter narrows the plot");
+
+        chart.set_bounds(Rect::new(0, 0, 60, 8));
+        let after = chart.resolution().expect("resolution after resize");
+        assert_eq!(after.x_range, before.x_range, "the time axis is unchanged");
+        assert!(after.columns > before.columns, "widening adds columns");
+        assert!((after.x_step - 60.0 / f64::from(after.columns)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_line_chart_x_labels_keep_range_after_widening() {
+        let series = vec![
+            Series::new("cpu").with_points(vec![Point::new(0.0, 10.0), Point::new(5.0, 50.0)])
+        ];
+        let narrow = LineChart::new(Rect::new(0, 0, 30, 8))
+            .with_x_range(0.0, 60.0)
+            .with_x_unit(" s")
+            .with_series(series.clone());
+        let wide = LineChart::new(Rect::new(0, 0, 60, 8))
+            .with_x_range(0.0, 60.0)
+            .with_x_unit(" s")
+            .with_series(series);
+        for chart in [&narrow, &wide] {
+            let rows = render(chart, chart.bounds());
+            let labels = rows.last().expect("label row");
+            assert!(labels.contains("0 s"), "min label: {labels:?}");
+            assert!(labels.contains("60 s"), "max label: {labels:?}");
+        }
+    }
+
+    #[test]
     fn test_line_chart_snapshot_with_axes_threshold_and_braille() {
         let chart = LineChart::new(Rect::new(0, 0, 24, 7))
             .with_title("CPU")
@@ -207,10 +258,10 @@ mod tests {
             rows,
             vec![
                 "CPU                     ",
-                "100% │                ⣀⠔",
-                "     │··············⡠⠊··",
-                "     │  ⢀⡠⠔⠊⠉⠒⠒⠤⠤⣀⠔⠉    ",
-                "  0% │⠔⠊⠁               ",
+                "100% │                 ⢰",
+                "     │·················⡇",
+                "     │      ⡜⠉⠉⠉⠉⠉⢆⣀⣀⣀⣰⠁",
+                "  0% │⠠⠤⠤⠤⠤⠴⠁           ",
                 "     └──────────────────",
                 "      0               3 ",
             ]

@@ -93,8 +93,8 @@ pub mod prelude {
     pub use crate::application::Application;
     pub use crate::bar_chart::BarChart;
     pub use crate::canvas::{
-        Bevel, Canvas, CellCanvas, Direction, FrameGadgets, FrameKind, FrameSpec, Gadget,
-        GadgetState, Orientation, ScrollHover, ScrollSpec,
+        Bevel, Canvas, CellCanvas, Direction, FrameGadgets, FrameHit, FrameKind, FrameLayout,
+        FrameScrollbars, FrameSpec, Gadget, GadgetState, Orientation, ScrollHover, ScrollSpec,
     };
     pub use crate::command::*;
     pub use crate::container::Container;

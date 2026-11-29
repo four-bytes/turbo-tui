@@ -17,7 +17,7 @@ use crate::core::{Buffer, Link, Position, Rect, Style};
 // All character/theme behaviour lives in the crate-internal `cell_skin` module.
 
 /// Visual elevation of a bevel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Bevel {
     /// The surface appears to rise out of the background.
     Raised,
@@ -26,7 +26,7 @@ pub enum Bevel {
 }
 
 /// A direction used by arrow gadgets and scrollbars.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Direction {
     /// Upwards.
     Up,
@@ -39,7 +39,7 @@ pub enum Direction {
 }
 
 /// A small frame control rendered on the title bar or border.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Gadget {
     /// Close button.
     Close,
@@ -53,26 +53,25 @@ pub enum Gadget {
     Arrow(Direction),
 }
 
-/// Semantic gadget state.
+/// Interaction state of a single gadget.
 ///
-/// `Inactive` and `Dragging` are neutral UI states needed to reproduce the
-/// inactive-window and drag-time cell styles.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Exactly the three interaction states of `foursix_look::GadgetState`. Focus
+/// (`active`) and dragging are window state and live on [`FrameSpec`], so the
+/// cell look resolves inactive and drag-time styles from
+/// [`FrameSpec::active`] / [`FrameSpec::dragging`] instead of a gadget variant.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GadgetState {
-    /// The owning window is not focused.
-    Inactive,
     /// Idle and focused.
+    #[default]
     Normal,
     /// Currently hovered by the pointer.
     Hover,
     /// Currently pressed.
     Pressed,
-    /// The owning window is being dragged or resized.
-    Dragging,
 }
 
 /// Orientation of a scrollbar (or another one-dimensional element).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Orientation {
     /// Vertical orientation.
     Vertical,
@@ -81,9 +80,15 @@ pub enum Orientation {
 }
 
 /// Which scrollbar element is hovered.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+///
+/// turbo-tui models hover per part (`Start`/`End`/`Track`/`Thumb`, see #83) so
+/// only the hovered arrow lights up. `foursix-look` still collapses the two
+/// arrows into `Arrow`; this enum is the finer form and will be the one
+/// re-exported once the look crate adopts per-part hover.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ScrollHover {
     /// Nothing is hovered.
+    #[default]
     None,
     /// The start arrow (up for vertical, left for horizontal) is hovered.
     Start,
@@ -96,7 +101,7 @@ pub enum ScrollHover {
 }
 
 /// The kind of frame to render.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FrameKind {
     /// Regular overlapping window.
     Window,
@@ -109,7 +114,7 @@ pub enum FrameKind {
 /// Presence and state of the interactive frame gadgets.
 ///
 /// `None` means the gadget is not shown at all.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FrameGadgets {
     /// Close button.
     pub close: Option<GadgetState>,
@@ -121,11 +126,42 @@ pub struct FrameGadgets {
     pub resize_grip: Option<GadgetState>,
 }
 
+/// Which scrollbars of a frame are visible.
+///
+/// Mirrors `foursix_look::FrameScrollbars`. The cell look draws its scrollbars
+/// on the frame border, so the requested side is reserved there rather than
+/// carved out of the client.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct FrameScrollbars {
+    /// A vertical scrollbar on the right frame edge.
+    pub vertical: bool,
+    /// A horizontal scrollbar on the bottom frame edge.
+    pub horizontal: bool,
+}
+
+impl FrameScrollbars {
+    /// No scrollbar.
+    pub const NONE: Self = Self::new(false, false);
+    /// Both scrollbars.
+    pub const BOTH: Self = Self::new(true, true);
+
+    /// Builds a scrollbar presence pair.
+    #[must_use]
+    pub const fn new(vertical: bool, horizontal: bool) -> Self {
+        Self {
+            vertical,
+            horizontal,
+        }
+    }
+}
+
 /// Semantic description of a frame border, title and gadgets.
 ///
-/// Geometry, hit-testing and theme resolution stay in the view; this is the
-/// neutral input to [`Canvas::draw_frame`].
-#[derive(Debug)]
+/// This is the neutral input to [`Canvas::draw_frame`] and to the look-owned
+/// `frame_layout`, which returns the geometry used by drawing *and*
+/// hit-testing (see [`FrameLayout`]). It mirrors `foursix_look::FrameSpec`:
+/// focus and drag are frame state, never gadget state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameSpec<'a> {
     /// Frame title (without the surrounding spaces).
     pub title: &'a str,
@@ -137,6 +173,8 @@ pub struct FrameSpec<'a> {
     pub dragging: bool,
     /// Presence and state of the frame gadgets.
     pub gadgets: FrameGadgets,
+    /// Which scrollbars the frame shows.
+    pub scrollbars: FrameScrollbars,
 }
 
 /// Semantic description of a scrollbar.
@@ -154,6 +192,119 @@ pub struct ScrollSpec {
     pub hover: ScrollHover,
     /// Whether the owning window is being dragged.
     pub dragging: bool,
+}
+
+/// Geometry of a look-owned frame, shared by drawing and hit-testing.
+///
+/// Mirrors `foursix_look::FrameLayout`. The cell look fills it from the theme's
+/// button tray, so the rectangles a frame draws and the rectangles it hits are
+/// the same by construction. `title_bar` is the full title row including the
+/// gadget boxes; `title_text` is the clamped area available to the centered
+/// title.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameLayout {
+    /// The full frame rectangle.
+    pub outer: Rect,
+    /// The title bar, including its gadgets.
+    pub title_bar: Rect,
+    /// The area for the title text, clipped by the gadget boxes.
+    pub title_text: Rect,
+    /// The interior content rectangle.
+    pub client: Rect,
+    /// Positioned gadget rectangles.
+    pub gadgets: Vec<(Gadget, Rect)>,
+    /// Resize grip in the bottom-right corner.
+    pub resize_grip: Option<Rect>,
+    /// Scrollbar rectangles as `[vertical, horizontal]`.
+    pub scrollbars: [Option<Rect>; 2],
+}
+
+impl FrameLayout {
+    /// An empty layout anchored at the frame position.
+    #[must_use]
+    pub fn empty(outer: Rect) -> Self {
+        let empty = Rect::new(outer.x, outer.y, 0, 0);
+        Self {
+            outer,
+            title_bar: empty,
+            title_text: empty,
+            client: empty,
+            gadgets: Vec::new(),
+            resize_grip: None,
+            scrollbars: [None, None],
+        }
+    }
+
+    /// The rectangle of a positioned gadget.
+    #[must_use]
+    pub fn gadget(&self, kind: Gadget) -> Option<Rect> {
+        self.gadgets
+            .iter()
+            .find_map(|(candidate, rect)| (*candidate == kind).then_some(*rect))
+    }
+
+    /// The rectangle of one scrollbar, if the frame shows it.
+    #[must_use]
+    pub fn scrollbar(&self, orientation: Orientation) -> Option<Rect> {
+        match orientation {
+            Orientation::Vertical => self.scrollbars[0],
+            Orientation::Horizontal => self.scrollbars[1],
+        }
+    }
+
+    /// Classifies a single point as a gadget, grip, scrollbar, client or title.
+    ///
+    /// Gadgets win over the title on overlap, so the drawn control is always the
+    /// one a click reaches.
+    #[must_use]
+    pub fn hit(&self, point: Position) -> Option<FrameHit> {
+        if !self.outer.contains(point) {
+            return None;
+        }
+        for (kind, rect) in &self.gadgets {
+            if rect.contains(point) {
+                return Some(FrameHit::Gadget(*kind));
+            }
+        }
+        if self.resize_grip.is_some_and(|rect| rect.contains(point)) {
+            return Some(FrameHit::ResizeGrip);
+        }
+        for (index, rect) in self.scrollbars.iter().enumerate() {
+            if rect.is_some_and(|rect| rect.contains(point)) {
+                let orientation = if index == 0 {
+                    Orientation::Vertical
+                } else {
+                    Orientation::Horizontal
+                };
+                return Some(FrameHit::Scrollbar(orientation));
+            }
+        }
+        if self.client.contains(point) {
+            return Some(FrameHit::Client);
+        }
+        if self.title_bar.contains(point) {
+            return Some(FrameHit::Title);
+        }
+        None
+    }
+}
+
+/// Which part of a frame a point hits.
+///
+/// Mirrors `foursix_look::FrameHit`; the cell look exposes the same parts to
+/// the frame's hit-testing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FrameHit {
+    /// The title bar outside the gadgets.
+    Title,
+    /// The interior content area.
+    Client,
+    /// One of the title-bar or size gadgets.
+    Gadget(Gadget),
+    /// The resize grip.
+    ResizeGrip,
+    /// A scrollbar.
+    Scrollbar(Orientation),
 }
 
 /// A drawing surface for views.
@@ -233,7 +384,10 @@ pub trait Canvas {
     ///
     /// The default implementation delegates to the crate-internal cell skin,
     /// which resolves the glyphs and style from the current theme and clips
-    /// every write to `clip`.
+    /// every write to `clip`. A standalone gadget has no frame context, so
+    /// [`GadgetState::Normal`] uses the normal pen and `Hover`/`Pressed` use the
+    /// hover pen; frame drawing resolves inactive and drag styles from the
+    /// [`FrameSpec`] instead.
     fn draw_gadget(&mut self, rect: Rect, gadget: Gadget, state: GadgetState, clip: Rect) {
         crate::cell_skin::draw_gadget(self, rect, gadget, state, clip);
     }
@@ -720,6 +874,7 @@ mod tests {
             active: false,
             dragging: false,
             gadgets: no_gadgets(),
+            scrollbars: FrameScrollbars::NONE,
         };
         {
             let mut canvas = CellCanvas::new(&mut buf);
@@ -756,6 +911,7 @@ mod tests {
             active: true,
             dragging: false,
             gadgets: no_gadgets(),
+            scrollbars: FrameScrollbars::NONE,
         };
         {
             let mut canvas = CellCanvas::new(&mut buf);

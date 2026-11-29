@@ -226,7 +226,7 @@ pub enum Gadget { Close, Zoom, Depth, Size, Arrow(Direction) }
 pub enum Bevel { Raised, Recessed }
 pub enum Direction { Up, Down, Left, Right }
 pub enum Orientation { Vertical, Horizontal }
-pub enum ScrollHover { None, Track, Thumb, Arrow }
+pub enum ScrollHover { None, Start, End, Track, Thumb }
 pub enum FrameKind { Window, Dialog, Single }
 
 pub struct FrameGadgets { pub close: Option<GadgetState>, pub minimize: Option<GadgetState>,

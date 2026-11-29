@@ -233,16 +233,16 @@
       "bg": "Cyan"
     },
     "thumb_hover": {
-      "fg": "White",
-      "bg": "Cyan"
+      "fg": "Cyan",
+      "bg": "Blue"
     },
     "arrows_hover": {
-      "fg": "White",
-      "bg": "Cyan"
+      "fg": "Cyan",
+      "bg": "Blue"
     },
     "track_hover": {
-      "fg": "White",
-      "bg": "Cyan"
+      "fg": "Cyan",
+      "bg": "Blue"
     },
     "track_inactive": {
       "fg": "DarkGray",

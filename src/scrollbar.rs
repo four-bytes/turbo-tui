@@ -23,8 +23,10 @@ pub use crate::canvas::Orientation;
 pub enum ScrollBarHover {
     /// Nothing hovered.
     None,
-    /// An arrow button is hovered.
-    Arrow,
+    /// The start arrow (up for vertical, left for horizontal) is hovered.
+    Start,
+    /// The end arrow (down for vertical, right for horizontal) is hovered.
+    End,
     /// The thumb is hovered.
     Thumb,
     /// The track (empty area) is hovered.
@@ -397,8 +399,10 @@ impl ScrollBar {
                 // Update hover state based on which part the mouse is over
                 let new_hover = match self.orientation {
                     Orientation::Vertical => {
-                        if rel_row == 0 || rel_row >= bounds.height.saturating_sub(1) {
-                            ScrollBarHover::Arrow
+                        if rel_row == 0 {
+                            ScrollBarHover::Start
+                        } else if rel_row >= bounds.height.saturating_sub(1) {
+                            ScrollBarHover::End
                         } else {
                             let track_pos = (rel_row - 1) as usize;
                             let (thumb_pos, thumb_len) = self.thumb_range();
@@ -410,8 +414,10 @@ impl ScrollBar {
                         }
                     }
                     Orientation::Horizontal => {
-                        if rel_col == 0 || rel_col >= bounds.width.saturating_sub(1) {
-                            ScrollBarHover::Arrow
+                        if rel_col == 0 {
+                            ScrollBarHover::Start
+                        } else if rel_col >= bounds.width.saturating_sub(1) {
+                            ScrollBarHover::End
                         } else {
                             let track_pos = (rel_col - 1) as usize;
                             let (thumb_pos, thumb_len) = self.thumb_range();
@@ -568,9 +574,10 @@ impl View for ScrollBar {
 
         let hover = match self.hovered {
             ScrollBarHover::None => ScrollHover::None,
+            ScrollBarHover::Start => ScrollHover::Start,
+            ScrollBarHover::End => ScrollHover::End,
             ScrollBarHover::Track => ScrollHover::Track,
             ScrollBarHover::Thumb => ScrollHover::Thumb,
-            ScrollBarHover::Arrow => ScrollHover::Arrow,
         };
 
         let spec = ScrollSpec {
@@ -830,5 +837,42 @@ mod tests {
         let mut up = mouse_at(0, 60_000, MouseEventKind::Up(MouseButton::Left));
         scrollbar.handle_event(&mut up);
         assert!(!scrollbar.is_dragging());
+    }
+
+    #[test]
+    fn test_scrollbar_hover_tracks_start_and_end_arrows_separately() {
+        let mut scrollbar = ScrollBar::vertical(Rect::new(0, 0, 1, 6));
+        scrollbar.set_params(50, 0, 100, 10, 1);
+
+        let mut start = mouse_at(0, 0, MouseEventKind::Moved);
+        scrollbar.handle_event(&mut start);
+        assert_eq!(scrollbar.hovered, ScrollBarHover::Start);
+
+        let mut end = mouse_at(0, 5, MouseEventKind::Moved);
+        scrollbar.handle_event(&mut end);
+        assert_eq!(scrollbar.hovered, ScrollBarHover::End);
+
+        // Track size 4, value 50 → thumb at row 1 + 2.
+        let mut thumb = mouse_at(0, 3, MouseEventKind::Moved);
+        scrollbar.handle_event(&mut thumb);
+        assert_eq!(scrollbar.hovered, ScrollBarHover::Thumb);
+
+        let mut track = mouse_at(0, 1, MouseEventKind::Moved);
+        scrollbar.handle_event(&mut track);
+        assert_eq!(scrollbar.hovered, ScrollBarHover::Track);
+    }
+
+    #[test]
+    fn test_scrollbar_horizontal_hover_tracks_left_and_right_arrows_separately() {
+        let mut scrollbar = ScrollBar::horizontal(Rect::new(0, 0, 6, 1));
+        scrollbar.set_params(50, 0, 100, 10, 1);
+
+        let mut start = mouse_at(0, 0, MouseEventKind::Moved);
+        scrollbar.handle_event(&mut start);
+        assert_eq!(scrollbar.hovered, ScrollBarHover::Start);
+
+        let mut end = mouse_at(5, 0, MouseEventKind::Moved);
+        scrollbar.handle_event(&mut end);
+        assert_eq!(scrollbar.hovered, ScrollBarHover::End);
     }
 }

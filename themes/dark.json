@@ -232,12 +232,12 @@
       "bg": "#1e1e1e"
     },
     "thumb_hover": {
-      "fg": "Cyan",
-      "bg": "#1e1e1e"
+      "fg": "#1e1e1e",
+      "bg": "Cyan"
     },
     "arrows_hover": {
-      "fg": "Cyan",
-      "bg": "#1e1e1e"
+      "fg": "#1e1e1e",
+      "bg": "Cyan"
     },
     "track_hover": {
       "fg": "White",

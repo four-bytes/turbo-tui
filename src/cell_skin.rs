@@ -520,16 +520,18 @@ pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
         return;
     }
 
-    // Resolve theme styles from the semantic scroll state.
-    let (track_style, thumb_style, arrows_style) = theme::with_current(|t| {
+    // Resolve theme styles from the semantic scroll state. Hover is per part:
+    // only the hovered arrow gets the hover pen, never both.
+    let (track_style, thumb_style, start_style, end_style) = theme::with_current(|t| {
         if spec.dragging {
             let style = dragging_style(t);
-            return (style, style, style);
+            return (style, style, style, style);
         }
         if !spec.active {
             return (
                 t.scrollbar_track_inactive,
                 t.scrollbar_thumb_inactive,
+                t.scrollbar_arrows_inactive,
                 t.scrollbar_arrows_inactive,
             );
         }
@@ -543,12 +545,17 @@ pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
         } else {
             t.scrollbar_thumb
         };
-        let arrows = if spec.hover == ScrollHover::Arrow {
+        let start = if spec.hover == ScrollHover::Start {
             t.scrollbar_arrows_hover
         } else {
             t.scrollbar_arrows
         };
-        (track, thumb, arrows)
+        let end = if spec.hover == ScrollHover::End {
+            t.scrollbar_arrows_hover
+        } else {
+            t.scrollbar_arrows
+        };
+        (track, thumb, start, end)
     });
 
     let track_size = match orientation {
@@ -564,9 +571,9 @@ pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
             for row in 0..height {
                 let buf_row = rect.y + u16::try_from(row).unwrap_or(0);
                 let (ch, style) = if row == 0 {
-                    (V_UP, arrows_style)
+                    (V_UP, start_style)
                 } else if row >= height.saturating_sub(1) {
-                    (V_DOWN, arrows_style)
+                    (V_DOWN, end_style)
                 } else if row - 1 == thumb_pos {
                     (V_THUMB, thumb_style)
                 } else {
@@ -580,9 +587,9 @@ pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
             for col in 0..width {
                 let buf_col = rect.x + u16::try_from(col).unwrap_or(0);
                 let (ch, style) = if col == 0 {
-                    (H_LEFT, arrows_style)
+                    (H_LEFT, start_style)
                 } else if col >= width.saturating_sub(1) {
-                    (H_RIGHT, arrows_style)
+                    (H_RIGHT, end_style)
                 } else if col - 1 == thumb_pos {
                     (H_THUMB, thumb_style)
                 } else {

@@ -85,12 +85,14 @@ pub enum Orientation {
 pub enum ScrollHover {
     /// Nothing is hovered.
     None,
+    /// The start arrow (up for vertical, left for horizontal) is hovered.
+    Start,
+    /// The end arrow (down for vertical, right for horizontal) is hovered.
+    End,
     /// The empty track is hovered.
     Track,
     /// The thumb is hovered.
     Thumb,
-    /// An arrow button is hovered.
-    Arrow,
 }
 
 /// The kind of frame to render.
@@ -560,6 +562,152 @@ mod tests {
         assert_eq!(buf.cell(Position::new(0, 0)).unwrap().symbol(), "◄");
         assert_eq!(buf.cell(Position::new(5, 0)).unwrap().symbol(), "►");
         assert_eq!(buf.cell(Position::new(3, 0)).unwrap().symbol(), "█");
+    }
+
+    /// Cell writes always store `underline_color = Some(Reset)`, while theme
+    /// pens leave it `None`. Ignore that field when comparing pens.
+    fn normalize_pen(mut style: Style) -> Style {
+        style.underline_color = None;
+        style
+    }
+
+    fn scroll_pens() -> (Style, Style, Style, Style, Style, Style) {
+        crate::theme::with_current(|t| {
+            (
+                normalize_pen(t.scrollbar_track),
+                normalize_pen(t.scrollbar_thumb),
+                normalize_pen(t.scrollbar_arrows),
+                normalize_pen(t.scrollbar_track_hover),
+                normalize_pen(t.scrollbar_thumb_hover),
+                normalize_pen(t.scrollbar_arrows_hover),
+            )
+        })
+    }
+
+    fn draw_scrollbar_with_hover(
+        rect: Rect,
+        orientation: Orientation,
+        hover: ScrollHover,
+    ) -> Buffer {
+        setup_default_theme();
+        let mut spec = sample_scroll_spec(50);
+        spec.hover = hover;
+        let mut buf = Buffer::empty(rect);
+        {
+            let mut canvas = CellCanvas::new(&mut buf);
+            canvas.draw_scrollbar(rect, orientation, &spec, rect);
+        }
+        buf
+    }
+
+    fn style_at(buf: &Buffer, x: u16, y: u16) -> Style {
+        normalize_pen(buf.cell(Position::new(x, y)).unwrap().style())
+    }
+
+    #[test]
+    fn test_draw_scrollbar_vertical_start_hover_highlights_only_up_arrow() {
+        let buf = draw_scrollbar_with_hover(
+            Rect::new(0, 0, 1, 6),
+            Orientation::Vertical,
+            ScrollHover::Start,
+        );
+        let (track, thumb, arrows, _, _, arrows_hover) = scroll_pens();
+
+        // track_size = 4, position 50 → thumb at row 1 + 2.
+        assert_eq!(
+            style_at(&buf, 0, 0),
+            arrows_hover,
+            "up arrow must be hovered"
+        );
+        assert_eq!(style_at(&buf, 0, 5), arrows, "down arrow must stay normal");
+        assert_eq!(style_at(&buf, 0, 1), track, "track must stay normal");
+        assert_eq!(style_at(&buf, 0, 3), thumb, "thumb must stay normal");
+    }
+
+    #[test]
+    fn test_draw_scrollbar_vertical_end_hover_highlights_only_down_arrow() {
+        let buf = draw_scrollbar_with_hover(
+            Rect::new(0, 0, 1, 6),
+            Orientation::Vertical,
+            ScrollHover::End,
+        );
+        let (track, thumb, arrows, _, _, arrows_hover) = scroll_pens();
+
+        assert_eq!(style_at(&buf, 0, 0), arrows, "up arrow must stay normal");
+        assert_eq!(
+            style_at(&buf, 0, 5),
+            arrows_hover,
+            "down arrow must be hovered"
+        );
+        assert_eq!(style_at(&buf, 0, 1), track, "track must stay normal");
+        assert_eq!(style_at(&buf, 0, 3), thumb, "thumb must stay normal");
+    }
+
+    #[test]
+    fn test_draw_scrollbar_vertical_track_hover_highlights_only_track() {
+        let buf = draw_scrollbar_with_hover(
+            Rect::new(0, 0, 1, 6),
+            Orientation::Vertical,
+            ScrollHover::Track,
+        );
+        let (_, _, arrows, track_hover, _, _) = scroll_pens();
+
+        assert_eq!(style_at(&buf, 0, 1), track_hover, "track must be hovered");
+        assert_eq!(style_at(&buf, 0, 0), arrows, "up arrow must stay normal");
+        assert_eq!(style_at(&buf, 0, 5), arrows, "down arrow must stay normal");
+    }
+
+    #[test]
+    fn test_draw_scrollbar_vertical_thumb_hover_highlights_only_thumb() {
+        let buf = draw_scrollbar_with_hover(
+            Rect::new(0, 0, 1, 6),
+            Orientation::Vertical,
+            ScrollHover::Thumb,
+        );
+        let (_, _, arrows, _, thumb_hover, _) = scroll_pens();
+
+        assert_eq!(style_at(&buf, 0, 3), thumb_hover, "thumb must be hovered");
+        assert_eq!(style_at(&buf, 0, 0), arrows, "up arrow must stay normal");
+        assert_eq!(style_at(&buf, 0, 5), arrows, "down arrow must stay normal");
+    }
+
+    #[test]
+    fn test_draw_scrollbar_horizontal_start_hover_highlights_only_left_arrow() {
+        let buf = draw_scrollbar_with_hover(
+            Rect::new(0, 0, 6, 1),
+            Orientation::Horizontal,
+            ScrollHover::Start,
+        );
+        let (track, thumb, arrows, _, _, arrows_hover) = scroll_pens();
+
+        // track_size = 4, position 50 → thumb at column 1 + 2.
+        assert_eq!(
+            style_at(&buf, 0, 0),
+            arrows_hover,
+            "left arrow must be hovered"
+        );
+        assert_eq!(style_at(&buf, 5, 0), arrows, "right arrow must stay normal");
+        assert_eq!(style_at(&buf, 1, 0), track, "track must stay normal");
+        assert_eq!(style_at(&buf, 3, 0), thumb, "thumb must stay normal");
+    }
+
+    #[test]
+    fn test_draw_scrollbar_horizontal_end_hover_highlights_only_right_arrow() {
+        let buf = draw_scrollbar_with_hover(
+            Rect::new(0, 0, 6, 1),
+            Orientation::Horizontal,
+            ScrollHover::End,
+        );
+        let (track, thumb, arrows, _, _, arrows_hover) = scroll_pens();
+
+        assert_eq!(style_at(&buf, 0, 0), arrows, "left arrow must stay normal");
+        assert_eq!(
+            style_at(&buf, 5, 0),
+            arrows_hover,
+            "right arrow must be hovered"
+        );
+        assert_eq!(style_at(&buf, 1, 0), track, "track must stay normal");
+        assert_eq!(style_at(&buf, 3, 0), thumb, "thumb must stay normal");
     }
 
     #[test]

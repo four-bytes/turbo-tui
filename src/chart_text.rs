@@ -491,14 +491,15 @@ fn draw_sparkline<C: Canvas + ?Sized>(canvas: &mut C, rect: Rect, spec: &ChartSp
     // A compact sparkline keeps one block row per series. When the widget is
     // taller than that, every series gets a multi-row band drawn as braille,
     // so the extra height adds vertical resolution (2 x 4 dots per cell)
-    // instead of leaving blank rows.
+    // instead of leaving blank rows. Bands stay bottom-aligned, so growing the
+    // widget adds rows above the compact layout instead of shifting it.
     let band_height = (plot.height / series_count).max(1);
+    let used_rows = band_height.saturating_mul(series_count).min(plot.height);
+    let first_band_y = plot.bottom().saturating_sub(used_rows);
 
     for (index, series) in spec.series.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
-        let band_y = plot
-            .y
-            .saturating_add((index as u16).saturating_mul(band_height));
+        let band_y = first_band_y.saturating_add((index as u16).saturating_mul(band_height));
         let band_h = band_height.min(plot.bottom().saturating_sub(band_y));
         if band_h == 0 {
             continue;
@@ -530,23 +531,31 @@ fn draw_sparkline<C: Canvas + ?Sized>(canvas: &mut C, rect: Rect, spec: &ChartSp
         draw_sparkline_band(
             canvas,
             Rect::new(plot.x, band_y, plot.width, band_h),
+            spec,
             series,
             x_bounds,
             y_bounds,
-            pens.series(series.palette),
+            &pens,
             clip,
         );
     }
 }
 
 /// Draws one series as a braille polyline filling a multi-row sparkline band.
+///
+/// Dots keep the threshold severity colour of the sample that painted them:
+/// normal, warning and critical each get their own mask (critical wins in a
+/// cell painted by several classes), so a tall sparkline stays consistent with
+/// the compact block row.
+#[allow(clippy::too_many_arguments)]
 fn draw_sparkline_band<C: Canvas + ?Sized>(
     canvas: &mut C,
     band: Rect,
+    spec: &ChartSpec,
     series: &Series,
     x_bounds: (f64, f64),
     y_bounds: (f64, f64),
-    style: Style,
+    pens: &Pens,
     clip: Rect,
 ) {
     let width = usize::from(band.width);
@@ -554,22 +563,46 @@ fn draw_sparkline_band<C: Canvas + ?Sized>(
     if width == 0 || height == 0 {
         return;
     }
-    let mut mask = vec![0u8; width * height];
+    let mut masks = [
+        vec![0u8; width * height],
+        vec![0u8; width * height],
+        vec![0u8; width * height],
+    ];
     let mut previous: Option<(i32, i32)> = None;
     for point in &series.points {
         let sub_x = map_x_sub(point.x, x_bounds, width);
         let sub_y = map_y_sub(point.y, y_bounds, height);
+        let class = match spec.severity_at(point.y) {
+            Some(Severity::Critical) => 2,
+            Some(Severity::Warning) => 1,
+            None => 0,
+        };
         match previous {
             Some((from_x, from_y)) => {
-                bresenham(&mut mask, width, height, from_x, from_y, sub_x, sub_y);
+                bresenham(
+                    &mut masks[class],
+                    width,
+                    height,
+                    from_x,
+                    from_y,
+                    sub_x,
+                    sub_y,
+                );
             }
-            None => set_dot(&mut mask, width, height, sub_x, sub_y),
+            None => set_dot(&mut masks[class], width, height, sub_x, sub_y),
         }
         previous = Some((sub_x, sub_y));
     }
     for row in 0..height {
         for col in 0..width {
-            let bits = mask[row * width + col];
+            let cell = row * width + col;
+            let (bits, style) = if masks[2][cell] != 0 {
+                (masks[2][cell], pens.critical)
+            } else if masks[1][cell] != 0 {
+                (masks[1][cell], pens.warning)
+            } else {
+                (masks[0][cell], pens.series(series.palette))
+            };
             if bits != 0 {
                 #[allow(clippy::cast_possible_truncation)]
                 canvas.put_char(
@@ -1002,7 +1035,7 @@ mod tests {
     use super::*;
     use crate::canvas::CellCanvas;
     use crate::core::{Buffer, Color};
-    use crate::data::Point;
+    use crate::data::{Point, Threshold};
 
     fn expected_bg() -> Color {
         crate::theme::with_current(|t| t.window_interior.bg.unwrap_or(Color::Reset))
@@ -1148,6 +1181,31 @@ mod tests {
             ])]);
         let rows = render_chart(&spec, Rect::new(0, 0, 12, 1));
         assert_eq!(rows, vec!["▁   ▄  ▂   ▆"]);
+    }
+
+    #[test]
+    fn test_sparkline_band_keeps_threshold_severity_colour() {
+        let spec = ChartSpec::sparkline()
+            .with_y_range(0.0, 100.0)
+            .with_thresholds(vec![Threshold::new(50.0, Severity::Warning)])
+            .with_series(vec![
+                Series::new("MEM").with_points(vec![Point::new(0.0, 90.0), Point::new(1.0, 90.0)])
+            ]);
+        let area = Rect::new(0, 0, 12, 3);
+        let mut buffer = Buffer::empty(area);
+        draw_chart(&mut CellCanvas::new(&mut buffer), area, &spec, area);
+        let warning = crate::theme::with_current(|t| t.chart_warning.fg);
+        let coloured = (1..area.height)
+            .any(|y| (0..area.width).any(|x| warning.is_some_and(|pen| buffer[(x, y)].fg == pen)));
+        assert!(
+            coloured,
+            "multi-row braille band must keep the warning threshold pen {warning:?}: {:?}",
+            (1..area.height)
+                .map(|y| (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

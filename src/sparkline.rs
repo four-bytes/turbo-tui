@@ -127,4 +127,23 @@ mod tests {
             "a 3-row sparkline must use both plot rows as a braille band: {rows:?}"
         );
     }
+
+    #[test]
+    fn test_sparkline_multi_series_bands_stay_bottom_aligned() {
+        let spark = Sparkline::new(Rect::new(0, 0, 12, 4))
+            .with_y_range(0.0, 10.0)
+            .with_series(vec![
+                Series::new("a").with_points(vec![Point::new(0.0, 5.0)]),
+                Series::new("b").with_points(vec![Point::new(1.0, 5.0)]),
+            ]);
+        let rows = render(&spark, Rect::new(0, 0, 12, 4));
+        assert!(
+            rows[1].trim().is_empty(),
+            "spare rows stay above the bands: {rows:?}"
+        );
+        assert!(
+            !rows[2].trim().is_empty() && !rows[3].trim().is_empty(),
+            "the two compact bands sit on the bottom rows: {rows:?}"
+        );
+    }
 }

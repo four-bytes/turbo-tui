@@ -786,6 +786,26 @@ impl Harness {
         self.scratch.join("opened.log")
     }
 
+    /// Reads the terminal cursor shape and blink state via `display -p`.
+    ///
+    /// tmux exposes `#{cursor_shape}` / `#{cursor_blinking}` only from version
+    /// 3.6, so older tmux returns `None`. The value is
+    /// `"<shape>|<blinking>"`, for example `"bar|1"`.
+    #[must_use]
+    pub fn cursor_shape(&self) -> Option<String> {
+        if !tmux_has_cursor_shape() {
+            return None;
+        }
+        let raw = self.tmux_stdout(&[
+            "display",
+            "-p",
+            "-t",
+            "e2e",
+            "#{cursor_shape}|#{cursor_blinking}",
+        ]);
+        Some(raw.trim().to_owned())
+    }
+
     fn send_mouse(&self, button: u8, x: u16, y: u16, release: bool) {
         let final_byte = if release { 'm' } else { 'M' };
         let x_plus = u32::from(x) + 1;
@@ -850,6 +870,32 @@ pub enum CheckFailure {
 // ---------------------------------------------------------------------------
 // Process helpers
 // ---------------------------------------------------------------------------
+
+/// Returns whether the installed tmux understands `#{cursor_shape}` (≥ 3.6).
+fn tmux_has_cursor_shape() -> bool {
+    let Ok(output) = Command::new("tmux").arg("-V").output() else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let raw = String::from_utf8_lossy(&output.stdout);
+    parse_tmux_version(&raw).is_some_and(|(major, minor)| (major, minor) >= (3, 6))
+}
+
+/// Parses `tmux -V` output such as `tmux 3.5a` or `tmux next-3.6`.
+fn parse_tmux_version(raw: &str) -> Option<(u32, u32)> {
+    let token = raw.split_whitespace().nth(1)?;
+    let token = token.trim_start_matches("next-");
+    let mut parts = token.split('.');
+    let major: u32 = parts.next()?.parse().ok()?;
+    let minor: String = parts
+        .next()?
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    Some((major, minor.parse().ok()?))
+}
 
 fn unique_scratch() -> PathBuf {
     let counter = COUNTER.fetch_add(1, Ordering::Relaxed);

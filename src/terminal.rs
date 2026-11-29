@@ -19,6 +19,7 @@ use crossterm::terminal::{Clear, ClearType};
 use unicode_width::UnicodeWidthStr;
 
 use crate::core::{Buffer, Cell, Color, LinkId, LinkTable, Modifier, Position, Rect};
+use crate::cursor::{CursorStyle, DECSCUSR_DEFAULT};
 use crate::hyperlink::{sanitized_url, DEFAULT_LINK_SCHEMES};
 
 /// Begins an OSC 8 hyperlink with a stable id parameter: `ESC ] 8 ; id=`.
@@ -348,6 +349,8 @@ pub struct Terminal<W: Write> {
     back: Buffer,
     cursor: Option<Position>,
     cursor_visible: bool,
+    cursor_style: CursorStyle,
+    cursor_style_emitted: Option<CursorStyle>,
     hyperlinks: bool,
     allowed_schemes: Vec<String>,
     trace: Option<TraceFile>,
@@ -375,6 +378,8 @@ impl<W: Write> Terminal<W> {
             back: Buffer::empty(area),
             cursor: None,
             cursor_visible: true,
+            cursor_style: CursorStyle::DEFAULT,
+            cursor_style_emitted: None,
             hyperlinks: false,
             allowed_schemes: DEFAULT_LINK_SCHEMES
                 .iter()
@@ -415,6 +420,44 @@ impl<W: Write> Terminal<W> {
     #[must_use]
     pub const fn size(&self) -> (u16, u16) {
         (self.width, self.height)
+    }
+
+    /// Returns the cursor style configured for the next visible frame.
+    #[must_use]
+    pub const fn cursor_style(&self) -> CursorStyle {
+        self.cursor_style
+    }
+
+    /// Sets the cursor style to emit with the next visible cursor.
+    ///
+    /// The style is stored only; the DECSCUSR sequence is written by the next
+    /// [`flush`](Terminal::flush) or [`show_cursor`](Terminal::show_cursor) that
+    /// has a visible cursor. While the cursor is hidden, no style is emitted.
+    pub fn set_cursor_style(&mut self, style: CursorStyle) {
+        self.cursor_style = style;
+    }
+
+    /// Restores the terminal's own cursor setting with DECSCUSR 0.
+    ///
+    /// Call this as the last cursor operation before leaving the alternate
+    /// screen: a later [`show_cursor`](Terminal::show_cursor) emits the
+    /// configured style again.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error produced while writing to the underlying writer.
+    pub fn reset_cursor_style(&mut self) -> io::Result<()> {
+        let mut frame = Vec::new();
+        {
+            let mut writer = TapWriter {
+                inner: &mut self.writer,
+                tap: &mut frame,
+            };
+            writer.write_all(&DECSCUSR_DEFAULT)?;
+            writer.inner.flush()?;
+        }
+        self.cursor_style_emitted = None;
+        self.trace_block("cursor-reset", &frame)
     }
 
     /// Returns whether OSC 8 hyperlink emission is enabled.
@@ -595,6 +638,11 @@ impl<W: Write> Terminal<W> {
             )?;
             match self.cursor {
                 Some(position) => {
+                    if self.cursor_style_emitted != Some(self.cursor_style) {
+                        let bytes = self.cursor_style.bytes();
+                        writer.write_all(&bytes)?;
+                        self.cursor_style_emitted = Some(self.cursor_style);
+                    }
                     queue!(&mut writer, MoveTo(position.x, position.y))?;
                     if !self.cursor_visible {
                         queue!(&mut writer, Show)?;
@@ -670,6 +718,11 @@ impl<W: Write> Terminal<W> {
                 inner: &mut self.writer,
                 tap: &mut frame,
             };
+            if self.cursor_style_emitted != Some(self.cursor_style) {
+                let bytes = self.cursor_style.bytes();
+                writer.write_all(&bytes)?;
+                self.cursor_style_emitted = Some(self.cursor_style);
+            }
             queue!(&mut writer, Show)?;
             writer.inner.flush()?;
         }
@@ -716,6 +769,8 @@ pub struct TestTerminal {
     cursor: Option<Position>,
     changed: usize,
     output: Vec<u8>,
+    cursor_style: CursorStyle,
+    cursor_style_emitted: Option<CursorStyle>,
     hyperlinks: bool,
     allowed_schemes: Vec<String>,
 }
@@ -733,6 +788,8 @@ impl TestTerminal {
             cursor: None,
             changed: 0,
             output: Vec::new(),
+            cursor_style: CursorStyle::DEFAULT,
+            cursor_style_emitted: None,
             hyperlinks: false,
             allowed_schemes: DEFAULT_LINK_SCHEMES
                 .iter()
@@ -765,6 +822,23 @@ impl TestTerminal {
         self.output.clear();
     }
 
+    /// Returns the cursor style configured for the next visible frame.
+    #[must_use]
+    pub const fn cursor_style(&self) -> CursorStyle {
+        self.cursor_style
+    }
+
+    /// Sets the cursor style to emit with the next visible draw.
+    pub fn set_cursor_style(&mut self, style: CursorStyle) {
+        self.cursor_style = style;
+    }
+
+    /// Appends the DECSCUSR default sequence and forgets the emitted style.
+    pub fn reset_cursor_style(&mut self) {
+        self.output.extend_from_slice(&DECSCUSR_DEFAULT);
+        self.cursor_style_emitted = None;
+    }
+
     /// Renders one frame into the back buffer and records the emitted bytes.
     ///
     /// # Panics
@@ -789,6 +863,10 @@ impl TestTerminal {
             &self.allowed_schemes,
         )
         .expect("writing to an in-memory Vec cannot fail");
+        if cursor.is_some() && self.cursor_style_emitted != Some(self.cursor_style) {
+            self.output.extend_from_slice(&self.cursor_style.bytes());
+            self.cursor_style_emitted = Some(self.cursor_style);
+        }
         self.front = self.back.clone();
         self.cursor = cursor;
     }
@@ -1003,6 +1081,104 @@ mod tests {
 
         terminal.draw(|_buffer| None);
         assert_eq!(terminal.cursor(), None);
+    }
+
+    /// Returns whether `output` contains `sequence`.
+    fn contains(output: &[u8], sequence: &[u8]) -> bool {
+        output
+            .windows(sequence.len())
+            .any(|window| window == sequence)
+    }
+
+    #[test]
+    fn test_test_terminal_emits_blinking_and_steady_bar() {
+        use crate::cursor::CursorShape;
+
+        let mut terminal = TestTerminal::new(4, 1);
+        terminal.set_cursor_style(CursorStyle::new(CursorShape::Bar, true));
+        terminal.draw(|_buffer| Some(Position::new(0, 0)));
+        assert!(contains(terminal.output(), b"\x1b[5 q"));
+        assert!(!contains(terminal.output(), b"\x1b[6 q"));
+
+        terminal.clear_output();
+        terminal.set_cursor_style(CursorStyle::new(CursorShape::Bar, false));
+        terminal.draw(|_buffer| Some(Position::new(0, 0)));
+        assert!(contains(terminal.output(), b"\x1b[6 q"));
+    }
+
+    #[test]
+    fn test_test_terminal_emits_blinking_underline_and_steady_block() {
+        use crate::cursor::CursorShape;
+
+        let mut terminal = TestTerminal::new(4, 1);
+        terminal.set_cursor_style(CursorStyle::new(CursorShape::Underline, true));
+        terminal.draw(|_buffer| Some(Position::new(0, 0)));
+        assert!(contains(terminal.output(), b"\x1b[3 q"));
+
+        terminal.clear_output();
+        terminal.set_cursor_style(CursorStyle::new(CursorShape::Block, false));
+        terminal.draw(|_buffer| Some(Position::new(0, 0)));
+        assert!(contains(terminal.output(), b"\x1b[2 q"));
+    }
+
+    #[test]
+    fn test_test_terminal_emits_cursor_style_only_once_until_changed() {
+        use crate::cursor::CursorShape;
+
+        let mut terminal = TestTerminal::new(4, 1);
+        terminal.set_cursor_style(CursorStyle::new(CursorShape::Bar, true));
+        terminal.draw(|_buffer| Some(Position::new(0, 0)));
+        assert!(contains(terminal.output(), b"\x1b[5 q"));
+
+        terminal.clear_output();
+        terminal.draw(|_buffer| Some(Position::new(0, 0)));
+        assert!(
+            terminal.output().is_empty(),
+            "an unchanged cursor style must not be emitted twice"
+        );
+
+        terminal.set_cursor_style(CursorStyle::new(CursorShape::Block, true));
+        terminal.draw(|_buffer| Some(Position::new(0, 0)));
+        assert!(contains(terminal.output(), b"\x1b[1 q"));
+    }
+
+    #[test]
+    fn test_test_terminal_emits_no_cursor_style_without_cursor() {
+        use crate::cursor::CursorShape;
+
+        let mut terminal = TestTerminal::new(4, 1);
+        terminal.set_cursor_style(CursorStyle::new(CursorShape::Bar, true));
+        terminal.draw(|_buffer| None);
+        assert!(
+            terminal.output().is_empty(),
+            "a hidden cursor must not emit DECSCUSR"
+        );
+    }
+
+    #[test]
+    fn test_test_terminal_reset_cursor_style_restores_default() {
+        use crate::cursor::CursorShape;
+
+        let mut terminal = TestTerminal::new(4, 1);
+        terminal.set_cursor_style(CursorStyle::new(CursorShape::Bar, true));
+        terminal.draw(|_buffer| Some(Position::new(0, 0)));
+        terminal.clear_output();
+
+        terminal.reset_cursor_style();
+        assert_eq!(terminal.output(), &DECSCUSR_DEFAULT[..]);
+        assert_eq!(terminal.cursor_style_emitted, None);
+    }
+
+    #[test]
+    fn test_terminal_emits_cursor_style_to_writer() {
+        use crate::cursor::CursorShape;
+
+        let mut terminal = Terminal::new(Vec::new(), 2, 1);
+        terminal.set_cursor_style(CursorStyle::new(CursorShape::Bar, true));
+        terminal
+            .draw(|_buffer| Some(Position::new(0, 0)))
+            .expect("draw succeeds");
+        assert!(contains(terminal.writer(), b"\x1b[5 q"));
     }
 
     #[test]

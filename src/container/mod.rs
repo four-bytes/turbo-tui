@@ -13,6 +13,7 @@ mod draw;
 
 use crate::canvas::Canvas;
 use crate::core::{Position, Rect};
+use crate::cursor::CursorShape;
 #[allow(unused_imports)]
 use crate::view::{
     Event, EventKind, GrowMode, OwnerType, View, ViewBase, ViewId, OF_POST_PROCESS, OF_PRE_PROCESS,
@@ -319,6 +320,16 @@ impl Container {
     pub fn cursor_position(&self) -> Option<Position> {
         let idx = self.focused?;
         self.children.get(idx)?.cursor_position()
+    }
+
+    /// Return the cursor shape requested by the focused child, if any.
+    ///
+    /// Delegates to the focused child's `View::cursor_shape()`; `None` means
+    /// the application should use the theme's cursor shape.
+    #[must_use]
+    pub fn cursor_shape(&self) -> Option<CursorShape> {
+        let idx = self.focused?;
+        self.children.get(idx)?.cursor_shape()
     }
 }
 

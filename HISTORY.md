@@ -1,6 +1,7 @@
 ## Unreleased
 
 ### Added
+- Configurable text cursor shape via DECSCUSR: `Theme::cursor_shape`/`cursor_blink` (JSON `cursor.shape`/`cursor.blink`), `View::cursor_shape()` per-context override, `Terminal::set_cursor_style`/`reset_cursor_style` with restore-on-exit, Insert toggles bar/block in `Memo`/`Editor`, and `cursor.width_px` (default 2) for the pixel-mode caret (Issue #80)
 - Scrollbar behaviour (#78): with a zero range (content fits) the bar draws no thumb, uses the new `scrollbar_track_disabled` / `scrollbar_thumb_disabled` / `scrollbar_arrows_disabled` pens and swallows clicks; the minimum thumb length is a theme setting (`scrollbar.thumb_min_h` / `thumb_min_v`, default 1) used by both the position maths and hit-testing, and `scrollbar_inactive: "dim" | "hidden"` hides unfocused scrollbars entirely so the frame border shows (Windows and Windows Classic themes use `hidden`, Turbo Vision keeps `dim`)
 - Editor/Memo text selection: mouse (click, drag, double-click word, triple-click line, shift-click, edge auto-scroll), keyboard (Shift+arrows/Home/End/PgUp/PgDn, Ctrl+A), selection replace/delete, clipboard copy/cut/paste with the internal clipboard plus OSC 52 emission, and grapheme-safe boundaries; the selection pen patches over syntax colours and bold (Issue #72)
 - New `Workbench` theme (`themes/workbench.json`) for text mode: Amiga OS 3.9 palette, single-line frames, left close gadget, Workbench menu/status/button/scrollbar look; all text pairs reach ≥ 4.5:1 contrast, covered by a unit test (Issue #37)

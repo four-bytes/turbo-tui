@@ -65,6 +65,7 @@ fn main() -> io::Result<()> {
 
     // Restore terminal
     terminal.show_cursor()?;
+    terminal.reset_cursor_style()?;
     disable_raw_mode()?;
     execute!(stdout, LeaveAlternateScreen, DisableMouseCapture)?;
 
@@ -112,6 +113,7 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
 
     // ── Event loop ─────────────────────────────────────────────────────
     // Draw once before entering the loop so the initial frame is visible.
+    terminal.set_cursor_style(app.cursor_style());
     terminal.draw(|buf| app.draw(&mut CellCanvas::new(buf)))?;
 
     // Target frame budget (~60 fps). When a burst of events is pending, the
@@ -192,6 +194,7 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
             }
 
             // Draw exactly once for the whole batch.
+            terminal.set_cursor_style(app.cursor_style());
             terminal.draw(|buf| app.draw(&mut CellCanvas::new(buf)))?;
 
             // Enforce the frame cap: sleep whatever is left of the budget.

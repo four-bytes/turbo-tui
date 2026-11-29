@@ -420,6 +420,15 @@ pub trait View {
         None
     }
 
+    /// Return the preferred terminal cursor shape for this view, if any.
+    ///
+    /// The application falls back to the theme cursor shape when this returns
+    /// `None`. Text editors use this to switch between insert (bar) and
+    /// overwrite (block) mode.
+    fn cursor_shape(&self) -> Option<crate::cursor::CursorShape> {
+        None
+    }
+
     /// Return the logical content size of this view, if known.
     ///
     /// Views that contain scrollable content (e.g. text editors, lists) should

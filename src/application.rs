@@ -458,6 +458,25 @@ impl Application {
     }
 
     // -------------------------------------------------------------------------
+    // Cursor
+    // -------------------------------------------------------------------------
+
+    /// Cursor style to apply to the terminal for the current frame.
+    ///
+    /// Theme shape/blink, overridden by the focused view's `cursor_shape()`
+    /// when no overlay is active.
+    #[must_use]
+    pub fn cursor_style(&self) -> crate::cursor::CursorStyle {
+        let style = crate::theme::with_current(crate::theme::Theme::cursor_style);
+        let shape = if self.overlay_manager.is_empty() {
+            self.desktop.cursor_shape()
+        } else {
+            None
+        };
+        shape.map_or(style, |shape| style.with_shape(shape))
+    }
+
+    // -------------------------------------------------------------------------
     // Drawing
     // -------------------------------------------------------------------------
 
@@ -1809,6 +1828,24 @@ mod tests {
             reported,
             Some(cursor_pos),
             "desktop.cursor_position() must return the focused child's position"
+        );
+    }
+
+    #[test]
+    fn test_cursor_style_uses_focused_view_shape() {
+        use crate::cursor::CursorShape;
+
+        let mut app = Application::new(screen());
+        let mut win = Window::new(Rect::new(2, 1, 40, 12), "Editor");
+        win.add(Box::new(crate::memo::Memo::new(Rect::new(0, 0, 38, 10))));
+        app.add_window(win);
+
+        let theme_style = crate::theme::with_current(crate::theme::Theme::cursor_style);
+        let style = app.cursor_style();
+        assert_eq!(
+            style,
+            theme_style.with_shape(CursorShape::Bar),
+            "the focused editor's bar must override the theme shape"
         );
     }
 

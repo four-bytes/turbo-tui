@@ -11,6 +11,7 @@ pub mod core;
 
 // Level 0: Foundation
 pub mod command;
+pub mod cursor;
 pub mod theme;
 
 // JSON theme serialization (optional, requires `json-themes` feature)
@@ -86,6 +87,7 @@ pub mod prelude {
     pub use crate::core::{
         Buffer, Cell, Color, Link, LinkId, LinkTable, LinkTarget, Modifier, Position, Rect, Style,
     };
+    pub use crate::cursor::{CursorShape, CursorStyle};
     pub use crate::desktop::Desktop;
     pub use crate::dialog::Dialog;
     pub use crate::editor::Editor;

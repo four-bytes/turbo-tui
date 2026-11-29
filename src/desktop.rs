@@ -12,6 +12,7 @@
 use crate::canvas::Canvas;
 use crate::container::Container;
 use crate::core::{Position, Rect};
+use crate::cursor::CursorShape;
 use crate::theme;
 use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId};
 use crate::window::Window;
@@ -356,6 +357,15 @@ impl Desktop {
     #[must_use]
     pub fn cursor_position(&self) -> Option<Position> {
         self.windows.cursor_position()
+    }
+
+    /// Return the cursor shape requested by the focused window's child, if any.
+    ///
+    /// Delegates to the internal [`Container`]; `None` means the application
+    /// should use the theme's cursor shape.
+    #[must_use]
+    pub fn cursor_shape(&self) -> Option<CursorShape> {
+        self.windows.cursor_shape()
     }
 
     /// Draw the desktop background.

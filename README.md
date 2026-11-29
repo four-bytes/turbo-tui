@@ -326,6 +326,7 @@ cargo run --example demo        # Run the interactive demo
   - [PLAN-v0.2.md](docs/PLAN-v0.2.md) — v0.2 rebuild architecture plan
   - [PLAN-v0.2.1.md](docs/PLAN-v0.2.1.md) — v0.2.1 progression plan
   - [PLAN-v0.2.2.md](docs/PLAN-v0.2.2.md) — MenuBar→Overlay refactor plan
+  - [CURSOR-SHAPE.md](docs/CURSOR-SHAPE.md) — Text cursor shapes (DECSCUSR), per-context override and pixel caret width
 - [ARCHITECTURE.md](ARCHITECTURE.md) — System diagram and module dependencies
 - [STANDARDS.md](STANDARDS.md) — Coding standards and conventions
 - [TESTING.md](TESTING.md) — Test architecture and patterns

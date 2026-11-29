@@ -1163,6 +1163,11 @@ impl View for Window {
         self.interior.cursor_position()
     }
 
+    /// Delegate the cursor shape to the interior container's focused child.
+    fn cursor_shape(&self) -> Option<crate::cursor::CursorShape> {
+        self.interior.cursor_shape()
+    }
+
     fn state(&self) -> u16 {
         self.base.state()
     }

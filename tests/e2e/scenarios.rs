@@ -1500,3 +1500,49 @@ fn scenario_13_range_zero_window_shows_no_thumb() {
 
     println!("scenario 13: range-0 Welcome draws no thumb");
 }
+
+// ---------------------------------------------------------------------------
+// 9b — cursor shape follows the editor insert/overwrite toggle (#80)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_9_cursor_shape_editor_and_insert() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+
+    if harness.cursor_shape().is_none() {
+        println!("scenario 9: skipped — tmux < 3.6 has no cursor_shape variable");
+        return;
+    }
+
+    assert!(
+        harness.click_text("//! turbo-tui"),
+        "editor anchor not found"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        harness.cursor_shape().as_deref(),
+        Some("bar|1"),
+        "editor insert mode must show a blinking bar"
+    );
+
+    harness.send_key("Insert");
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        harness.cursor_shape().as_deref(),
+        Some("block|1"),
+        "overwrite mode must show a blinking block"
+    );
+
+    harness.send_key("Insert");
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        harness.cursor_shape().as_deref(),
+        Some("bar|1"),
+        "a second Insert must return to insert mode"
+    );
+
+    println!("scenario 9: editor cursor shape toggles bar/block on Insert");
+}

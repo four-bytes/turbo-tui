@@ -54,11 +54,13 @@
 //!   "static_text": { "fg": "Yellow", "bg": "Blue" },
 //!   "link": { "fg": "LightCyan", "bg": "Blue", "underline": true },
 //!   "scrollbar_inactive": "dim",
-//!   "scrollbar": { "thumb_min_h": 3, "thumb_min_v": 3, ... }
+//!   "scrollbar": { "thumb_min_h": 3, "thumb_min_v": 3, ... },
+//!   "cursor": { "shape": "bar", "blink": true, "width_px": 2 }
 //! }
 //! ```
 
 use crate::core::{Color, Modifier, Style};
+use crate::cursor::CursorShape;
 use crate::theme::{ButtonSide, ScrollbarInactive, Theme};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -867,6 +869,71 @@ fn default_link_visited() -> StyleValue {
 // Top-level theme data model
 // ============================================================================
 
+/// Cursor shape in a JSON theme file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorShapeValue {
+    /// Full cell block.
+    #[default]
+    Block,
+    /// Underscore at the bottom of the cell.
+    Underline,
+    /// Thin vertical bar at the left edge of the cell.
+    Bar,
+}
+
+impl From<CursorShapeValue> for CursorShape {
+    fn from(value: CursorShapeValue) -> Self {
+        match value {
+            CursorShapeValue::Block => Self::Block,
+            CursorShapeValue::Underline => Self::Underline,
+            CursorShapeValue::Bar => Self::Bar,
+        }
+    }
+}
+
+impl From<CursorShape> for CursorShapeValue {
+    fn from(value: CursorShape) -> Self {
+        match value {
+            CursorShape::Block => Self::Block,
+            CursorShape::Underline => Self::Underline,
+            CursorShape::Bar => Self::Bar,
+        }
+    }
+}
+
+/// Text cursor configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CursorSection {
+    /// Cursor shape (default: `block`).
+    #[serde(default)]
+    pub shape: CursorShapeValue,
+    /// Whether the cursor blinks (default: `true`).
+    #[serde(default = "default_cursor_blink")]
+    pub blink: bool,
+    /// Width of the drawn caret in pixel mode, in pixels (default: `2`).
+    #[serde(default = "default_cursor_width_px")]
+    pub width_px: u16,
+}
+
+fn default_cursor_blink() -> bool {
+    true
+}
+
+fn default_cursor_width_px() -> u16 {
+    2
+}
+
+impl Default for CursorSection {
+    fn default() -> Self {
+        Self {
+            shape: CursorShapeValue::default(),
+            blink: default_cursor_blink(),
+            width_px: default_cursor_width_px(),
+        }
+    }
+}
+
 /// JSON-serializable theme data model.
 ///
 /// This is the top-level structure that maps to a JSON theme file.
@@ -918,6 +985,9 @@ pub struct ThemeData {
     /// Memo (text editor) styles.
     #[serde(default)]
     pub memo: MemoSection,
+    /// Text cursor configuration.
+    #[serde(default)]
+    pub cursor: CursorSection,
 }
 
 // ============================================================================
@@ -964,6 +1034,9 @@ impl ThemeData {
             button_margin_left: self.window.button_margin_left,
             button_margin_right: self.window.button_margin_right,
             resize_grip_char: self.window.resize_grip_char.chars().next().unwrap_or('◢'),
+            cursor_shape: self.cursor.shape.into(),
+            cursor_blink: self.cursor.blink,
+            cursor_width_px: self.cursor.width_px,
 
             minimize_button_text: self.window.minimize_button_text.clone(),
             maximize_button_text: self.window.maximize_button_text.clone(),
@@ -1230,6 +1303,11 @@ impl ThemeData {
                 thumb_min_v: theme.scrollbar_thumb_min_v,
             },
             scrollbar_inactive: theme.scrollbar_inactive.into(),
+            cursor: CursorSection {
+                shape: theme.cursor_shape.into(),
+                blink: theme.cursor_blink,
+                width_px: theme.cursor_width_px,
+            },
         }
     }
 
@@ -2122,5 +2200,44 @@ mod tests {
             .link_visited
             .add_modifier
             .contains(Modifier::UNDERLINED));
+    }
+
+    #[test]
+    fn test_cursor_defaults_for_legacy_theme() {
+        let mut value = serde_json::to_value(ThemeData::from_theme(&Theme::turbo_vision(), "t"))
+            .expect("serialize");
+        value
+            .as_object_mut()
+            .expect("theme data is an object")
+            .remove("cursor");
+
+        let data: ThemeData = serde_json::from_value(value).expect("deserialize");
+        assert_eq!(data.cursor.shape, CursorShapeValue::Block);
+        assert!(data.cursor.blink);
+        assert_eq!(data.cursor.width_px, 2);
+
+        let theme = data.to_theme();
+        assert_eq!(theme.cursor_shape, CursorShape::Block);
+        assert!(theme.cursor_blink);
+        assert_eq!(theme.cursor_width_px, 2);
+    }
+
+    #[test]
+    fn test_cursor_section_values_and_roundtrip() {
+        let mut value = serde_json::to_value(ThemeData::from_theme(&Theme::turbo_vision(), "t"))
+            .expect("serialize");
+        value["cursor"] = serde_json::json!({ "shape": "bar", "blink": false, "width_px": 3 });
+
+        let data: ThemeData = serde_json::from_value(value).expect("deserialize");
+        let theme = data.to_theme();
+        assert_eq!(theme.cursor_shape, CursorShape::Bar);
+        assert!(!theme.cursor_blink);
+        assert_eq!(theme.cursor_width_px, 3);
+
+        let json = data.to_json().expect("serialize");
+        let parsed = ThemeData::from_json(&json).expect("parse");
+        assert_eq!(parsed.cursor.shape, CursorShapeValue::Bar);
+        assert!(!parsed.cursor.blink);
+        assert_eq!(parsed.cursor.width_px, 3);
     }
 }

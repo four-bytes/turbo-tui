@@ -408,6 +408,10 @@ impl View for Editor {
         self.memo_cursor_position()
     }
 
+    fn cursor_shape(&self) -> Option<crate::cursor::CursorShape> {
+        self.memo.cursor_shape()
+    }
+
     fn content_size_hint(&self) -> Option<(u16, u16)> {
         self.memo.content_size_hint()
     }
@@ -555,6 +559,18 @@ mod tests {
     fn test_editor_cursor_position_none_when_not_focused() {
         let editor = Editor::new(Rect::new(10, 5, 30, 10));
         assert_eq!(editor.cursor_position(), None);
+    }
+
+    #[test]
+    fn test_editor_cursor_shape_follows_memo() {
+        let mut editor = Editor::new(Rect::new(0, 0, 30, 10));
+        assert_eq!(editor.cursor_shape(), Some(crate::cursor::CursorShape::Bar));
+
+        editor.memo.set_overwrite(true);
+        assert_eq!(
+            editor.cursor_shape(),
+            Some(crate::cursor::CursorShape::Block)
+        );
     }
 
     #[test]

@@ -17,6 +17,7 @@
 //! ```
 
 use crate::core::{Color, Modifier, Style};
+use crate::cursor::{CursorShape, CursorStyle};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
@@ -282,6 +283,14 @@ pub struct Theme {
     /// background is replaced.
     pub memo_selection: Style,
 
+    // ── Text Cursor ────────────────────────────────────────────────────
+    /// Terminal text cursor shape in cell mode (DECSCUSR). Default: `Block`.
+    pub cursor_shape: CursorShape,
+    /// Whether the terminal text cursor blinks. Default: `true`.
+    pub cursor_blink: bool,
+    /// Width of the drawn caret in pixel mode, in pixels (used by #34). Default: `2`.
+    pub cursor_width_px: u16,
+
     // ── Resize Grip Character ──────────────────────────────────────────
     /// Resize grip character (default: '◢').
     pub resize_grip_char: char,
@@ -521,8 +530,17 @@ impl Theme {
             // colours and bold survive underneath.
             memo_selection: Style::default().bg(Color::Cyan),
             // ── Resize grip ─────────────────────────────────────────────
+            cursor_shape: CursorShape::Block,
+            cursor_blink: true,
+            cursor_width_px: 2,
             resize_grip_char: '◢',
         }
+    }
+
+    /// Cursor style from the theme (shape + blink).
+    #[must_use]
+    pub const fn cursor_style(&self) -> CursorStyle {
+        CursorStyle::new(self.cursor_shape, self.cursor_blink)
     }
 }
 

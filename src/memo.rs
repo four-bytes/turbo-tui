@@ -17,6 +17,7 @@
 use crate::canvas::Canvas;
 use crate::clipboard;
 use crate::core::{Position, Rect};
+use crate::cursor::CursorShape;
 use crate::theme;
 use crate::view::{
     Event, EventKind, GrowMode, View, ViewBase, ViewId, OF_SELECTABLE, SF_DRAGGING, SF_FOCUSED,
@@ -73,6 +74,8 @@ pub struct Memo {
     anchor: Option<(usize, usize)>,
     /// Whether a mouse drag currently extends the selection.
     selecting: bool,
+    /// Whether typed characters replace the character under the caret.
+    overwrite: bool,
     /// Last click for double/triple click detection.
     last_click: Option<ClickRecord>,
     /// Scroll offset as (vertical lines, horizontal columns).
@@ -98,6 +101,7 @@ impl Memo {
             cursor: (0, 0),
             anchor: None,
             selecting: false,
+            overwrite: false,
             last_click: None,
             scroll: (0, 0),
         }
@@ -151,6 +155,22 @@ impl Memo {
     #[must_use]
     pub fn cursor(&self) -> (usize, usize) {
         self.cursor
+    }
+
+    /// Returns whether the memo is in overwrite mode.
+    #[must_use]
+    pub fn overwrite(&self) -> bool {
+        self.overwrite
+    }
+
+    /// Enables or disables overwrite mode.
+    pub fn set_overwrite(&mut self, overwrite: bool) {
+        self.overwrite = overwrite;
+    }
+
+    /// Toggles between insert and overwrite mode.
+    pub fn toggle_overwrite(&mut self) {
+        self.overwrite = !self.overwrite;
     }
 
     /// Get the current scroll offset `(vertical, horizontal)`.
@@ -497,6 +517,11 @@ impl Memo {
                 self.text[line].truncate(col);
                 self.text.insert(line + 1, rest);
                 self.cursor = (line + 1, 0);
+            } else if self.overwrite && self.anchor.is_none() && col < self.text[line].len() {
+                // Replace the grapheme under the caret instead of inserting.
+                let next = Self::next_grapheme(&self.text[line], col);
+                self.text[line].replace_range(col..next, &c.to_string());
+                self.cursor.1 += c.len_utf8();
             } else {
                 self.text[line].insert(col, c);
                 self.cursor.1 += c.len_utf8();
@@ -825,6 +850,14 @@ impl View for Memo {
         Some(Position::new(x, y))
     }
 
+    fn cursor_shape(&self) -> Option<CursorShape> {
+        Some(if self.overwrite {
+            CursorShape::Block
+        } else {
+            CursorShape::Bar
+        })
+    }
+
     fn content_size_hint(&self) -> Option<(u16, u16)> {
         #[allow(clippy::cast_possible_truncation)]
         Some((
@@ -905,6 +938,10 @@ impl Memo {
             }
             KeyCode::Insert if shift => {
                 self.paste_clipboard();
+            }
+            KeyCode::Insert if !ctrl && !shift => {
+                self.toggle_overwrite();
+                self.base.mark_dirty();
             }
             KeyCode::Delete if shift => {
                 self.cut_selection();
@@ -1507,6 +1544,93 @@ mod tests {
 
         let pos = memo.cursor_position();
         assert_eq!(pos, Some(Position::new(13, 5))); // 10 + 3
+    }
+
+    #[test]
+    fn test_memo_insert_toggles_overwrite() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10));
+        assert!(!memo.overwrite());
+
+        let mut event = key_event(KeyCode::Insert, KeyModifiers::NONE);
+        memo.handle_event(&mut event);
+        assert!(memo.overwrite());
+        assert!(event.is_cleared());
+
+        let mut event = key_event(KeyCode::Insert, KeyModifiers::NONE);
+        memo.handle_event(&mut event);
+        assert!(!memo.overwrite());
+    }
+
+    #[test]
+    fn test_memo_overwrite_replaces_char_under_cursor() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("abc");
+        memo.set_overwrite(true);
+        memo.cursor = (0, 0);
+
+        let mut event = key_event(KeyCode::Char('X'), KeyModifiers::NONE);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.text(), "Xbc");
+        assert_eq!(memo.cursor(), (0, 1));
+    }
+
+    #[test]
+    fn test_memo_overwrite_replaces_wide_grapheme() {
+        let mut memo = Memo::new(Rect::new(0, 0, 30, 10)).with_text("a界c");
+        memo.set_overwrite(true);
+        memo.cursor = (0, 1);
+
+        memo.insert_char('X');
+
+        assert_eq!(memo.text(), "aXc");
+        assert_eq!(memo.cursor(), (0, 2));
+    }
+
+    #[test]
+    fn test_memo_overwrite_replaces_combining_grapheme() {
+        let mut memo = Memo::new(Rect::new(0, 0, 30, 10)).with_text("e\u{301}x");
+        memo.set_overwrite(true);
+        memo.cursor = (0, 0);
+
+        memo.insert_char('a');
+
+        assert_eq!(memo.text(), "ax");
+        assert_eq!(memo.cursor(), (0, 1));
+    }
+
+    #[test]
+    fn test_memo_overwrite_at_end_appends() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("abc");
+        memo.set_overwrite(true);
+        memo.cursor = (0, 3);
+
+        let mut event = key_event(KeyCode::Char('X'), KeyModifiers::NONE);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.text(), "abcX");
+        assert_eq!(memo.cursor(), (0, 4));
+    }
+
+    #[test]
+    fn test_memo_overwrite_newline_still_splits() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10)).with_text("abc");
+        memo.set_overwrite(true);
+        memo.cursor = (0, 1);
+
+        let mut event = key_event(KeyCode::Enter, KeyModifiers::NONE);
+        memo.handle_event(&mut event);
+
+        assert_eq!(memo.text(), "a\nbc");
+        assert_eq!(memo.cursor(), (1, 0));
+    }
+
+    #[test]
+    fn test_memo_cursor_shape_insert_and_overwrite() {
+        let mut memo = Memo::new(Rect::new(0, 0, 40, 10));
+        assert_eq!(memo.cursor_shape(), Some(CursorShape::Bar));
+
+        memo.set_overwrite(true);
+        assert_eq!(memo.cursor_shape(), Some(CursorShape::Block));
     }
 
     #[test]

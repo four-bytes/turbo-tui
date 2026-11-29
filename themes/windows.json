@@ -219,7 +219,10 @@
   "link": { "fg": "#000080", "bg": "#c0c0c0", "underline": true },
   "link_hover": { "fg": "#0000ff", "bg": "#c0c0c0", "bold": true, "underline": true },
   "link_visited": { "fg": "#800080", "bg": "#c0c0c0", "underline": true },
+  "scrollbar_inactive": "hidden",
   "scrollbar": {
+    "thumb_min_h": 3,
+    "thumb_min_v": 3,
     "track": {
       "fg": "DarkGrey",
       "bg": "#000080"

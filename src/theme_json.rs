@@ -17,6 +17,16 @@
 //! - Named presets: `"double"`, `"single"`, `"bold"`, `"round"`
 //! - Custom: `{ "tl": "╔", "tr": "╗", "bl": "╚", "br": "╝", "h": "═", "v": "║" }`
 //!
+//! Scrollbar behaviour (all fields optional, defaults keep older themes intact):
+//! - `scrollbar.thumb_min_h` / `scrollbar.thumb_min_v`: minimum thumb length in
+//!   cells (default `1`). Drawing, drag and hit-testing read the same value.
+//! - `scrollbar.track_disabled` / `thumb_disabled` / `arrows_disabled`: pens used
+//!   when the content fits (range 0). They default to the matching `*_inactive`
+//!   pen; a disabled bar draws no thumb and ignores clicks.
+//! - `scrollbar_inactive`: `"dim"` (default) renders unfocused scrollbars with
+//!   the muted inactive pens, `"hidden"` omits them entirely so the frame border
+//!   shows instead (Windows style).
+//!
 //! # Example
 //!
 //! ```json
@@ -43,12 +53,13 @@
 //!   "button": { ... },
 //!   "static_text": { "fg": "Yellow", "bg": "Blue" },
 //!   "link": { "fg": "LightCyan", "bg": "Blue", "underline": true },
-//!   "scrollbar": { ... }
+//!   "scrollbar_inactive": "dim",
+//!   "scrollbar": { "thumb_min_h": 3, "thumb_min_v": 3, ... }
 //! }
 //! ```
 
 use crate::core::{Color, Modifier, Style};
-use crate::theme::{ButtonSide, Theme};
+use crate::theme::{ButtonSide, ScrollbarInactive, Theme};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -533,6 +544,35 @@ pub struct ButtonSection {
     pub hover: StyleValue,
 }
 
+/// How a theme draws scrollbars of unfocused windows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScrollbarInactiveValue {
+    /// Draw the scrollbar with the muted inactive pens.
+    #[default]
+    Dim,
+    /// Draw no scrollbar at all; the plain frame border shows instead.
+    Hidden,
+}
+
+impl From<ScrollbarInactiveValue> for ScrollbarInactive {
+    fn from(value: ScrollbarInactiveValue) -> Self {
+        match value {
+            ScrollbarInactiveValue::Dim => Self::Dim,
+            ScrollbarInactiveValue::Hidden => Self::Hidden,
+        }
+    }
+}
+
+impl From<ScrollbarInactive> for ScrollbarInactiveValue {
+    fn from(value: ScrollbarInactive) -> Self {
+        match value {
+            ScrollbarInactive::Dim => Self::Dim,
+            ScrollbarInactive::Hidden => Self::Hidden,
+        }
+    }
+}
+
 /// Scrollbar styles.
 #[derive(Debug, Clone, Serialize)]
 pub struct ScrollbarSection {
@@ -560,6 +600,16 @@ pub struct ScrollbarSection {
     pub thumb_inactive: StyleValue,
     /// Arrow buttons inactive style.
     pub arrows_inactive: StyleValue,
+    /// Track style when the content fits (nothing to scroll).
+    pub track_disabled: StyleValue,
+    /// Thumb style when the content fits (not drawn).
+    pub thumb_disabled: StyleValue,
+    /// Arrow buttons style when the content fits.
+    pub arrows_disabled: StyleValue,
+    /// Minimum thumb length in cells for horizontal scrollbars.
+    pub thumb_min_h: u16,
+    /// Minimum thumb length in cells for vertical scrollbars.
+    pub thumb_min_v: u16,
 }
 
 /// Wire form of [`ScrollbarSection`] with optional hover pens.
@@ -583,6 +633,16 @@ struct ScrollbarSectionWire {
     thumb_inactive: StyleValue,
     #[serde(default = "default_scrollbar_arrows_inactive")]
     arrows_inactive: StyleValue,
+    #[serde(default)]
+    track_disabled: Option<StyleValue>,
+    #[serde(default)]
+    thumb_disabled: Option<StyleValue>,
+    #[serde(default)]
+    arrows_disabled: Option<StyleValue>,
+    #[serde(default = "default_thumb_min")]
+    thumb_min_h: u16,
+    #[serde(default = "default_thumb_min")]
+    thumb_min_v: u16,
 }
 
 impl<'de> Deserialize<'de> for ScrollbarSection {
@@ -594,6 +654,17 @@ impl<'de> Deserialize<'de> for ScrollbarSection {
         let track_hover = wire.track_hover.unwrap_or_else(|| wire.track.hover_pen());
         let thumb_hover = wire.thumb_hover.unwrap_or_else(|| wire.thumb.hover_pen());
         let arrows_hover = wire.arrows_hover.unwrap_or_else(|| wire.arrows.hover_pen());
+        // Disabled pens fall back to the inactive pens so existing themes keep
+        // their own muted look without listing three more colours.
+        let track_disabled = wire
+            .track_disabled
+            .unwrap_or_else(|| wire.track_inactive.clone());
+        let thumb_disabled = wire
+            .thumb_disabled
+            .unwrap_or_else(|| wire.thumb_inactive.clone());
+        let arrows_disabled = wire
+            .arrows_disabled
+            .unwrap_or_else(|| wire.arrows_inactive.clone());
         Ok(Self {
             track: wire.track,
             thumb: wire.thumb,
@@ -604,6 +675,11 @@ impl<'de> Deserialize<'de> for ScrollbarSection {
             track_inactive: wire.track_inactive,
             thumb_inactive: wire.thumb_inactive,
             arrows_inactive: wire.arrows_inactive,
+            track_disabled,
+            thumb_disabled,
+            arrows_disabled,
+            thumb_min_h: wire.thumb_min_h,
+            thumb_min_v: wire.thumb_min_v,
         })
     }
 }
@@ -756,6 +832,10 @@ fn default_scrollbar_arrows_inactive() -> StyleValue {
     StyleValue::from_style(Style::default().fg(Color::Gray).bg(Color::Blue))
 }
 
+fn default_thumb_min() -> u16 {
+    1
+}
+
 fn default_link() -> StyleValue {
     StyleValue::from_style(
         Style::default()
@@ -826,6 +906,9 @@ pub struct ThemeData {
     pub link_visited: StyleValue,
     /// Scrollbar styles.
     pub scrollbar: ScrollbarSection,
+    /// How scrollbars of unfocused windows are drawn (`dim` or `hidden`).
+    #[serde(default)]
+    pub scrollbar_inactive: ScrollbarInactiveValue,
     /// Input line styles.
     #[serde(default)]
     pub input_line: InputLineSection,
@@ -990,6 +1073,12 @@ impl ThemeData {
             scrollbar_track_inactive: self.scrollbar.track_inactive.to_style(),
             scrollbar_thumb_inactive: self.scrollbar.thumb_inactive.to_style(),
             scrollbar_arrows_inactive: self.scrollbar.arrows_inactive.to_style(),
+            scrollbar_track_disabled: self.scrollbar.track_disabled.to_style(),
+            scrollbar_thumb_disabled: self.scrollbar.thumb_disabled.to_style(),
+            scrollbar_arrows_disabled: self.scrollbar.arrows_disabled.to_style(),
+            scrollbar_inactive: self.scrollbar_inactive.into(),
+            scrollbar_thumb_min_h: self.scrollbar.thumb_min_h,
+            scrollbar_thumb_min_v: self.scrollbar.thumb_min_v,
         }
     }
 
@@ -1134,7 +1223,13 @@ impl ThemeData {
                 track_inactive: StyleValue::from_style(theme.scrollbar_track_inactive),
                 thumb_inactive: StyleValue::from_style(theme.scrollbar_thumb_inactive),
                 arrows_inactive: StyleValue::from_style(theme.scrollbar_arrows_inactive),
+                track_disabled: StyleValue::from_style(theme.scrollbar_track_disabled),
+                thumb_disabled: StyleValue::from_style(theme.scrollbar_thumb_disabled),
+                arrows_disabled: StyleValue::from_style(theme.scrollbar_arrows_disabled),
+                thumb_min_h: theme.scrollbar_thumb_min_h,
+                thumb_min_v: theme.scrollbar_thumb_min_v,
             },
+            scrollbar_inactive: theme.scrollbar_inactive.into(),
         }
     }
 
@@ -1628,6 +1723,97 @@ mod tests {
         assert_eq!(theme.scrollbar_track_hover.bg, theme.scrollbar_track.fg);
         assert_eq!(theme.scrollbar_thumb_hover.fg, theme.scrollbar_thumb.bg);
         assert_eq!(theme.scrollbar_arrows_hover.fg, theme.scrollbar_arrows.bg);
+    }
+
+    #[test]
+    fn test_scrollbar_thumb_min_and_inactive_default_for_legacy_themes() {
+        let path = std::path::Path::new("themes/turbo-vision.json");
+        if !path.exists() {
+            return;
+        }
+        let data = ThemeData::load_from_file(path)
+            .unwrap_or_else(|e| panic!("Failed to load turbo-vision.json: {e}"));
+
+        // Simulate a theme that predates the scrollbar behaviour fields.
+        let mut value = serde_json::to_value(&data).expect("Should serialize");
+        value
+            .as_object_mut()
+            .expect("ThemeData serializes to object")
+            .remove("scrollbar_inactive");
+        let scrollbar = value
+            .get_mut("scrollbar")
+            .and_then(serde_json::Value::as_object_mut)
+            .expect("theme has a scrollbar object");
+        scrollbar.remove("thumb_min_h");
+        scrollbar.remove("thumb_min_v");
+        scrollbar.remove("track_disabled");
+        scrollbar.remove("thumb_disabled");
+        scrollbar.remove("arrows_disabled");
+
+        let legacy: ThemeData = serde_json::from_value(value).expect("Should deserialize");
+        let theme = legacy.to_theme();
+
+        assert_eq!(theme.scrollbar_thumb_min_h, 1);
+        assert_eq!(theme.scrollbar_thumb_min_v, 1);
+        assert_eq!(
+            theme.scrollbar_inactive,
+            crate::theme::ScrollbarInactive::Dim
+        );
+        // Missing disabled pens fall back to the theme's own inactive pens.
+        assert_eq!(
+            theme.scrollbar_track_disabled,
+            theme.scrollbar_track_inactive
+        );
+        assert_eq!(
+            theme.scrollbar_thumb_disabled,
+            theme.scrollbar_thumb_inactive
+        );
+        assert_eq!(
+            theme.scrollbar_arrows_disabled,
+            theme.scrollbar_arrows_inactive
+        );
+    }
+
+    #[test]
+    fn test_scrollbar_behaviour_roundtrip() {
+        let mut theme = Theme::turbo_vision();
+        theme.scrollbar_thumb_min_h = 3;
+        theme.scrollbar_thumb_min_v = 4;
+        theme.scrollbar_inactive = crate::theme::ScrollbarInactive::Hidden;
+
+        let data = ThemeData::from_theme(&theme, "Roundtrip");
+        let restored = data.to_theme();
+
+        assert_eq!(restored.scrollbar_thumb_min_h, 3);
+        assert_eq!(restored.scrollbar_thumb_min_v, 4);
+        assert_eq!(
+            restored.scrollbar_inactive,
+            crate::theme::ScrollbarInactive::Hidden
+        );
+    }
+
+    #[test]
+    fn test_windows_themes_hide_inactive_scrollbars() {
+        let mut checked = 0;
+        for file in ["themes/windows.json", "themes/windows-classic.json"] {
+            let path = std::path::Path::new(file);
+            if !path.exists() {
+                continue;
+            }
+            let data = ThemeData::load_from_file(path)
+                .unwrap_or_else(|e| panic!("Failed to load {file}: {e}"));
+            assert_eq!(
+                data.scrollbar_inactive,
+                ScrollbarInactiveValue::Hidden,
+                "{file} must hide inactive scrollbars"
+            );
+            assert!(
+                data.scrollbar.thumb_min_h >= 3,
+                "{file} horizontal thumb should be easier to grab"
+            );
+            checked += 1;
+        }
+        assert!(checked > 0, "no shipped windows theme found");
     }
 
     /// Map a core `Color` to its sRGB channel triple for WCAG luminance math.

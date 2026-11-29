@@ -537,11 +537,11 @@ mod tests {
             );
         }
 
-        // track_size = 4, position 50 → 50 * 4 / 100 = 2 → thumb at row 1 + 2.
+        // track_size = 4, min thumb 1 → travel 3, position 50 → 50 * 3 / 100 = 1.
         assert_eq!(buf.cell(Position::new(0, 0)).unwrap().symbol(), "▲");
         assert_eq!(buf.cell(Position::new(0, 5)).unwrap().symbol(), "▼");
         assert_eq!(buf.cell(Position::new(0, 1)).unwrap().symbol(), "░");
-        assert_eq!(buf.cell(Position::new(0, 3)).unwrap().symbol(), "█");
+        assert_eq!(buf.cell(Position::new(0, 2)).unwrap().symbol(), "█");
     }
 
     #[test]
@@ -558,10 +558,10 @@ mod tests {
             );
         }
 
-        // track_size = 4, position 50 → thumb at column 1 + 2.
+        // track_size = 4, min thumb 1 → travel 3, position 50 → 50 * 3 / 100 = 1.
         assert_eq!(buf.cell(Position::new(0, 0)).unwrap().symbol(), "◄");
         assert_eq!(buf.cell(Position::new(5, 0)).unwrap().symbol(), "►");
-        assert_eq!(buf.cell(Position::new(3, 0)).unwrap().symbol(), "█");
+        assert_eq!(buf.cell(Position::new(2, 0)).unwrap().symbol(), "█");
     }
 
     /// Cell writes always store `underline_color = Some(Reset)`, while theme
@@ -613,7 +613,7 @@ mod tests {
         );
         let (track, thumb, arrows, _, _, arrows_hover) = scroll_pens();
 
-        // track_size = 4, position 50 → thumb at row 1 + 2.
+        // track_size = 4, min thumb 1 → travel 3, position 50 → thumb at row 1 + 1.
         assert_eq!(
             style_at(&buf, 0, 0),
             arrows_hover,
@@ -621,7 +621,7 @@ mod tests {
         );
         assert_eq!(style_at(&buf, 0, 5), arrows, "down arrow must stay normal");
         assert_eq!(style_at(&buf, 0, 1), track, "track must stay normal");
-        assert_eq!(style_at(&buf, 0, 3), thumb, "thumb must stay normal");
+        assert_eq!(style_at(&buf, 0, 2), thumb, "thumb must stay normal");
     }
 
     #[test]
@@ -640,7 +640,7 @@ mod tests {
             "down arrow must be hovered"
         );
         assert_eq!(style_at(&buf, 0, 1), track, "track must stay normal");
-        assert_eq!(style_at(&buf, 0, 3), thumb, "thumb must stay normal");
+        assert_eq!(style_at(&buf, 0, 2), thumb, "thumb must stay normal");
     }
 
     #[test]
@@ -666,7 +666,7 @@ mod tests {
         );
         let (_, _, arrows, _, thumb_hover, _) = scroll_pens();
 
-        assert_eq!(style_at(&buf, 0, 3), thumb_hover, "thumb must be hovered");
+        assert_eq!(style_at(&buf, 0, 2), thumb_hover, "thumb must be hovered");
         assert_eq!(style_at(&buf, 0, 0), arrows, "up arrow must stay normal");
         assert_eq!(style_at(&buf, 0, 5), arrows, "down arrow must stay normal");
     }
@@ -680,7 +680,7 @@ mod tests {
         );
         let (track, thumb, arrows, _, _, arrows_hover) = scroll_pens();
 
-        // track_size = 4, position 50 → thumb at column 1 + 2.
+        // track_size = 4, min thumb 1 → travel 3, position 50 → thumb at column 1 + 1.
         assert_eq!(
             style_at(&buf, 0, 0),
             arrows_hover,
@@ -688,7 +688,7 @@ mod tests {
         );
         assert_eq!(style_at(&buf, 5, 0), arrows, "right arrow must stay normal");
         assert_eq!(style_at(&buf, 1, 0), track, "track must stay normal");
-        assert_eq!(style_at(&buf, 3, 0), thumb, "thumb must stay normal");
+        assert_eq!(style_at(&buf, 2, 0), thumb, "thumb must stay normal");
     }
 
     #[test]
@@ -707,7 +707,7 @@ mod tests {
             "right arrow must be hovered"
         );
         assert_eq!(style_at(&buf, 1, 0), track, "track must stay normal");
-        assert_eq!(style_at(&buf, 3, 0), thumb, "thumb must stay normal");
+        assert_eq!(style_at(&buf, 2, 0), thumb, "thumb must stay normal");
     }
 
     #[test]

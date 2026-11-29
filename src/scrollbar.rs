@@ -6,8 +6,9 @@
 //! - Draggable thumb for direct positioning
 
 use crate::canvas::{Canvas, ScrollHover, ScrollSpec};
-use crate::cell_skin::scroll_thumb_position;
+use crate::cell_skin::scroll_thumb_geometry;
 use crate::core::Rect;
+use crate::theme::{self, ScrollbarInactive};
 use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
 use std::any::Any;
 
@@ -174,6 +175,10 @@ impl ScrollBar {
         self.page_step = page_step.max(1);
         self.arrow_step = arrow_step.max(1);
         self.set_value(value);
+        if self.is_disabled() {
+            self.dragging_thumb = false;
+            self.hovered = ScrollBarHover::None;
+        }
     }
 
     /// Get the current scroll value.
@@ -221,6 +226,15 @@ impl ScrollBar {
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    /// Whether there is nothing to scroll (`max == min`).
+    ///
+    /// A disabled scrollbar draws no thumb and ignores mouse input; its arrows
+    /// and track use the theme's `scrollbar_*_disabled` pens.
+    #[must_use]
+    pub fn is_disabled(&self) -> bool {
+        self.max_val <= self.min_val
     }
 
     /// Whether the thumb is currently being dragged.
@@ -272,50 +286,66 @@ impl ScrollBar {
         }
     }
 
-    /// Calculate thumb position (pixel/cell coordinate).
+    /// Whether the theme hides this scrollbar while its window is unfocused.
+    fn hidden_inactive(&self) -> bool {
+        !self.active && theme::with_current(|t| t.scrollbar_inactive == ScrollbarInactive::Hidden)
+    }
+
+    /// Whether mouse input must be swallowed instead of acted on.
+    fn input_suppressed(&self) -> bool {
+        self.is_disabled() || self.hidden_inactive()
+    }
+
+    /// Theme-configured minimum thumb length for this orientation, in cells.
+    fn theme_thumb_min(&self) -> i32 {
+        theme::with_current(|t| {
+            i32::from(match self.orientation {
+                Orientation::Vertical => t.scrollbar_thumb_min_v,
+                Orientation::Horizontal => t.scrollbar_thumb_min_h,
+            })
+        })
+    }
+
+    /// Calculate thumb position (cell coordinate).
     ///
     /// Returns the position of the thumb in track cells from the start.
     /// For vertical: row offset from arrow up.
     /// For horizontal: column offset from arrow left.
+    #[cfg(test)]
     fn thumb_position(&self) -> usize {
+        self.thumb_range().0
+    }
+
+    /// Calculate the thumb cell range (start, length).
+    ///
+    /// Both the offset and the minimum length come from the theme, so drawing
+    /// and hit-testing always agree.
+    fn thumb_range(&self) -> (usize, usize) {
         let bounds = self.base.bounds();
         let track_size = match self.orientation {
             Orientation::Vertical => i32::from(bounds.height.saturating_sub(2)),
             Orientation::Horizontal => i32::from(bounds.width.saturating_sub(2)),
         };
-        usize::try_from(scroll_thumb_position(
+
+        scroll_thumb_geometry(
             self.value - self.min_val,
             self.max_val - self.min_val,
             track_size,
-        ))
-        .unwrap_or(0)
-    }
-
-    /// Calculate the thumb cell range (start, length).
-    ///
-    /// The thumb always occupies at least one cell.
-    fn thumb_range(&self) -> (usize, usize) {
-        let bounds = self.base.bounds();
-        let track_size = match self.orientation {
-            Orientation::Vertical => bounds.height.saturating_sub(2) as usize,
-            Orientation::Horizontal => bounds.width.saturating_sub(2) as usize,
-        };
-
-        if track_size == 0 {
-            return (0, 1);
-        }
-
-        // Thumb at least 1 cell
-        let thumb_pos = self.thumb_position().min(track_size.saturating_sub(1));
-        (thumb_pos, 1)
+            self.theme_thumb_min(),
+        )
     }
 
     /// Update value from mouse drag position.
     ///
     /// Called during thumb drag to update value proportionally.
     fn update_value_from_position(&mut self, position: usize) {
+        if self.is_disabled() {
+            self.set_value(self.min_val);
+            return;
+        }
+
         let bounds = self.base.bounds();
-        let range = (self.max_val - self.min_val).max(1);
+        let range = self.max_val - self.min_val;
 
         let track_size = match self.orientation {
             Orientation::Vertical => i32::from(bounds.height.saturating_sub(2)),
@@ -326,15 +356,45 @@ impl ScrollBar {
             return;
         }
 
-        // A pointer beyond the last track cell means "scroll to the end".
+        // The thumb centre can travel `track_size - thumb_len` cells, so that
+        // is the denominator that maps a pointer position back to a value.
+        let (_, thumb_len) = scroll_thumb_geometry(0, range, track_size, self.theme_thumb_min());
+        let track_size_usize = usize::try_from(track_size).unwrap_or(usize::MAX);
+        let travel = track_size_usize.saturating_sub(thumb_len);
+        if travel == 0 {
+            self.set_value(self.min_val);
+            return;
+        }
+
+        // A pointer beyond the last reachable cell means "scroll to the end".
         // Clamping before scaling keeps the multiply inside i64 range even for
         // mouse coordinates up to u16::MAX (the drag may leave the bar).
-        let track_size_usize = usize::try_from(track_size).unwrap_or(usize::MAX);
-        let clamped = position.min(track_size_usize);
+        let clamped = position.min(travel);
         let pos_i64 = i64::try_from(clamped).unwrap_or(i64::MAX);
         let offset =
-            i32::try_from((pos_i64 * i64::from(range)) / i64::from(track_size)).unwrap_or(range);
+            i32::try_from((pos_i64 * i64::from(range)) / i64::try_from(travel).unwrap_or(i64::MAX))
+                .unwrap_or(range);
         self.set_value(self.min_val.saturating_add(offset));
+    }
+
+    /// Swallow mouse input for a disabled or theme-hidden scrollbar.
+    fn swallow_input(&mut self, inside: bool, kind: MouseEventKind, event: &mut Event) {
+        if !inside {
+            return;
+        }
+        match kind {
+            MouseEventKind::Down(MouseButton::Left)
+            | MouseEventKind::Drag(MouseButton::Left)
+            | MouseEventKind::Up(MouseButton::Left) => {
+                self.dragging_thumb = false;
+                event.handled = true;
+            }
+            _ => {}
+        }
+        if self.hovered != ScrollBarHover::None {
+            self.hovered = ScrollBarHover::None;
+            self.base.mark_dirty();
+        }
     }
 
     /// Handle mouse event.
@@ -345,11 +405,20 @@ impl ScrollBar {
         let col = mouse.column;
         let row = mouse.row;
 
-        if col < bounds.x
-            || col >= bounds.x + bounds.width
-            || row < bounds.y
-            || row >= bounds.y + bounds.height
-        {
+        let inside = col >= bounds.x
+            && col < bounds.x + bounds.width
+            && row >= bounds.y
+            && row < bounds.y + bounds.height;
+
+        // A disabled bar (nothing to scroll) or one hidden by the theme while
+        // its window is unfocused must not react; swallow presses inside the
+        // bar so they cannot fall through to the window underneath.
+        if self.input_suppressed() {
+            self.swallow_input(inside, mouse.kind, event);
+            return;
+        }
+
+        if !inside {
             // Capture an in-progress thumb drag even after the pointer leaves
             // the bar, so the value still follows the mouse.
             if self.dragging_thumb {
@@ -635,8 +704,8 @@ impl View for ScrollBar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cell_skin::{H_LEFT, H_RIGHT, V_DOWN, V_UP};
-    use crate::core::Buffer;
+    use crate::cell_skin::{H_LEFT, H_RIGHT, V_DOWN, V_THUMB, V_UP};
+    use crate::core::{Buffer, Color, Style};
     use crossterm::event::KeyModifiers;
 
     fn mouse_at(col: u16, row: u16, kind: MouseEventKind) -> Event {
@@ -695,16 +764,16 @@ mod tests {
         // Height 12: 1 up arrow + 10 track + 1 down arrow
 
         scrollbar.set_params(0, 0, 100, 10, 1);
-        // track_size = 10, valid positions: 0..=9 (track_size - 1 = 9)
-        // value=0: 0 * 10 / 100 = 0
+        // track_size = 10, min thumb length 1 → travel 9
+        // value=0: 0 * 9 / 100 = 0
         assert_eq!(scrollbar.thumb_position(), 0);
 
         scrollbar.set_value(50);
-        // value=50: 50 * 10 / 100 = 5
-        assert_eq!(scrollbar.thumb_position(), 5);
+        // value=50: 50 * 9 / 100 = 4
+        assert_eq!(scrollbar.thumb_position(), 4);
 
         scrollbar.set_value(100);
-        // value=100: 100 * 10 / 100 = 10 → clamped to 9
+        // value=100: 100 * 9 / 100 = 9 (thumb ends on the last track cell)
         assert_eq!(scrollbar.thumb_position(), 9);
     }
 
@@ -812,10 +881,10 @@ mod tests {
         // At value 0, thumb is at position 0
         assert_eq!(scrollbar.thumb_position(), 0);
 
-        // At value 50, track_pos = 50 * 8 / 100 = 4
+        // At value 50, track_pos = 50 * (8 - 1) / 100 = 3
         scrollbar.set_value(50);
         let pos = scrollbar.thumb_position();
-        assert_eq!(pos, 4);
+        assert_eq!(pos, 3);
     }
 
     #[test]
@@ -852,8 +921,8 @@ mod tests {
         scrollbar.handle_event(&mut end);
         assert_eq!(scrollbar.hovered, ScrollBarHover::End);
 
-        // Track size 4, value 50 → thumb at row 1 + 2.
-        let mut thumb = mouse_at(0, 3, MouseEventKind::Moved);
+        // Track size 4, min length 1, value 50 → travel 3, thumb at row 1 + 1.
+        let mut thumb = mouse_at(0, 2, MouseEventKind::Moved);
         scrollbar.handle_event(&mut thumb);
         assert_eq!(scrollbar.hovered, ScrollBarHover::Thumb);
 
@@ -874,5 +943,191 @@ mod tests {
         let mut end = mouse_at(5, 0, MouseEventKind::Moved);
         scrollbar.handle_event(&mut end);
         assert_eq!(scrollbar.hovered, ScrollBarHover::End);
+    }
+
+    /// Runs `f` with a copy of the current theme after `mutate`, then restores
+    /// the original so sequential tests share the default look.
+    fn with_theme<R>(mutate: impl FnOnce(&mut crate::theme::Theme), f: impl FnOnce() -> R) -> R {
+        let original = crate::theme::with_current(std::clone::Clone::clone);
+        let mut themed = original.clone();
+        mutate(&mut themed);
+        crate::theme::set(themed);
+        let result = f();
+        crate::theme::set(original);
+        result
+    }
+
+    #[test]
+    fn test_scrollbar_range_zero_draws_no_thumb_with_disabled_pens() {
+        with_theme(
+            |t| {
+                t.scrollbar_track_disabled = Style::default().fg(Color::Red).bg(Color::Black);
+                t.scrollbar_arrows_disabled = Style::default().fg(Color::Green).bg(Color::Black);
+                t.scrollbar_thumb_disabled = Style::default().fg(Color::Magenta).bg(Color::Black);
+            },
+            || {
+                let mut scrollbar = ScrollBar::vertical(Rect::new(0, 0, 1, 6));
+                scrollbar.set_params(0, 0, 0, 4, 1);
+                assert!(scrollbar.is_disabled());
+
+                let mut buf = Buffer::empty(Rect::new(0, 0, 1, 6));
+                scrollbar.draw(
+                    &mut crate::canvas::CellCanvas::new(&mut buf),
+                    Rect::new(0, 0, 1, 6),
+                );
+
+                assert_eq!(
+                    buf[(0, 0)].fg,
+                    Color::Green,
+                    "up arrow must use scrollbar_arrows_disabled"
+                );
+                assert_eq!(
+                    buf[(0, 5)].fg,
+                    Color::Green,
+                    "down arrow must use scrollbar_arrows_disabled"
+                );
+                assert_eq!(
+                    buf[(0, 2)].fg,
+                    Color::Red,
+                    "track must use scrollbar_track_disabled"
+                );
+                for row in 0..6 {
+                    assert_ne!(
+                        buf[(0, row)].symbol(),
+                        V_THUMB.to_string().as_str(),
+                        "range 0 must draw no thumb at row {row}"
+                    );
+                }
+            },
+        );
+    }
+
+    #[test]
+    fn test_scrollbar_range_zero_ignores_clicks() {
+        let mut scrollbar = ScrollBar::vertical(Rect::new(0, 0, 1, 6));
+        scrollbar.set_params(0, 0, 0, 4, 1);
+
+        for row in [0, 1, 5] {
+            let mut down = mouse_at(0, row, MouseEventKind::Down(MouseButton::Left));
+            scrollbar.handle_event(&mut down);
+            assert!(down.handled, "range-0 click at row {row} must be swallowed");
+        }
+
+        assert_eq!(scrollbar.value(), 0);
+        assert!(!scrollbar.is_dragging());
+    }
+
+    #[test]
+    fn test_scrollbar_theme_thumb_min_length_at_edges() {
+        with_theme(
+            |t| t.scrollbar_thumb_min_v = 3,
+            || {
+                // Height 12 → 10 track cells; a 3-cell thumb travels 7 cells.
+                let mut scrollbar = ScrollBar::vertical(Rect::new(0, 0, 1, 12));
+                scrollbar.set_params(0, 0, 100, 10, 1);
+                assert_eq!(scrollbar.thumb_range(), (0, 3));
+
+                let mut buf = Buffer::empty(Rect::new(0, 0, 1, 12));
+                scrollbar.draw(
+                    &mut crate::canvas::CellCanvas::new(&mut buf),
+                    Rect::new(0, 0, 1, 12),
+                );
+                for row in 1..=3 {
+                    assert_eq!(buf[(0, row)].symbol(), V_THUMB.to_string().as_str());
+                }
+
+                scrollbar.set_value(50);
+                assert_eq!(scrollbar.thumb_range(), (3, 3));
+
+                // At the end the thumb covers the last three track cells.
+                scrollbar.set_value(100);
+                assert_eq!(scrollbar.thumb_range(), (7, 3));
+
+                let mut buf = Buffer::empty(Rect::new(0, 0, 1, 12));
+                scrollbar.draw(
+                    &mut crate::canvas::CellCanvas::new(&mut buf),
+                    Rect::new(0, 0, 1, 12),
+                );
+                for row in 8..=10 {
+                    assert_eq!(buf[(0, row)].symbol(), V_THUMB.to_string().as_str());
+                }
+                assert_eq!(buf[(0, 11)].symbol(), V_DOWN.to_string().as_str());
+            },
+        );
+    }
+
+    #[test]
+    fn test_scrollbar_theme_thumb_min_length_horizontal() {
+        with_theme(
+            |t| t.scrollbar_thumb_min_h = 3,
+            || {
+                // Width 10 → 8 track cells; a 3-cell thumb travels 5 cells.
+                let mut scrollbar = ScrollBar::horizontal(Rect::new(0, 0, 10, 1));
+                scrollbar.set_params(0, 0, 100, 8, 1);
+                assert_eq!(scrollbar.thumb_range(), (0, 3));
+
+                scrollbar.set_value(100);
+                assert_eq!(scrollbar.thumb_range(), (5, 3));
+            },
+        );
+    }
+
+    #[test]
+    fn test_scrollbar_hidden_inactive_draws_nothing_until_focused() {
+        with_theme(
+            |t| t.scrollbar_inactive = ScrollbarInactive::Hidden,
+            || {
+                let mut scrollbar = ScrollBar::vertical(Rect::new(0, 0, 1, 6));
+                scrollbar.set_params(50, 0, 100, 10, 1);
+                scrollbar.set_active(false);
+
+                let mut buf = Buffer::empty(Rect::new(0, 0, 1, 6));
+                for row in 0..6 {
+                    buf.cell_mut((0, row)).expect("cell").set_char('X');
+                }
+                scrollbar.draw(
+                    &mut crate::canvas::CellCanvas::new(&mut buf),
+                    Rect::new(0, 0, 1, 6),
+                );
+                for row in 0..6 {
+                    assert_eq!(
+                        buf[(0, row)].symbol(),
+                        "X",
+                        "hidden inactive scrollbar must not draw row {row}"
+                    );
+                }
+
+                // Focus brings it back.
+                scrollbar.set_active(true);
+                scrollbar.draw(
+                    &mut crate::canvas::CellCanvas::new(&mut buf),
+                    Rect::new(0, 0, 1, 6),
+                );
+                assert_eq!(buf[(0, 0)].symbol(), V_UP.to_string().as_str());
+                assert!(buf
+                    .content()
+                    .iter()
+                    .any(|cell| cell.symbol() == V_THUMB.to_string().as_str()));
+            },
+        );
+    }
+
+    #[test]
+    fn test_scrollbar_hidden_inactive_ignores_clicks() {
+        with_theme(
+            |t| t.scrollbar_inactive = ScrollbarInactive::Hidden,
+            || {
+                let mut scrollbar = ScrollBar::vertical(Rect::new(0, 0, 1, 10));
+                scrollbar.set_params(50, 0, 100, 10, 1);
+                scrollbar.set_active(false);
+
+                let mut down = mouse_at(0, 1, MouseEventKind::Down(MouseButton::Left));
+                scrollbar.handle_event(&mut down);
+
+                assert!(down.handled, "clicks on a hidden bar must be swallowed");
+                assert_eq!(scrollbar.value(), 50);
+                assert!(!scrollbar.is_dragging());
+            },
+        );
     }
 }

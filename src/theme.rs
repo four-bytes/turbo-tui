@@ -37,6 +37,19 @@ pub enum ButtonSide {
 // ============================================================================
 // Theme struct
 // ============================================================================
+// ============================================================================
+// ScrollbarInactive enum
+// ============================================================================
+
+/// How a theme draws the scrollbars of unfocused windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScrollbarInactive {
+    /// Draw the scrollbar with the muted `scrollbar_*_inactive` pens.
+    #[default]
+    Dim,
+    /// Do not draw the scrollbar at all; the plain frame border shows instead.
+    Hidden,
+}
 
 /// Complete color theme for all turbo-tui widgets.
 ///
@@ -189,6 +202,18 @@ pub struct Theme {
     pub scrollbar_thumb_inactive: Style,
     /// Scrollbar arrows when parent is inactive/unfocused.
     pub scrollbar_arrows_inactive: Style,
+    /// Scrollbar track when the content fits (nothing to scroll).
+    pub scrollbar_track_disabled: Style,
+    /// Scrollbar thumb when the content fits (never drawn, kept for theme parity).
+    pub scrollbar_thumb_disabled: Style,
+    /// Scrollbar arrows when the content fits (nothing to scroll).
+    pub scrollbar_arrows_disabled: Style,
+    /// How scrollbars of unfocused windows are drawn.
+    pub scrollbar_inactive: ScrollbarInactive,
+    /// Minimum thumb length in cells for horizontal scrollbars (default 1).
+    pub scrollbar_thumb_min_h: u16,
+    /// Minimum thumb length in cells for vertical scrollbars (default 1).
+    pub scrollbar_thumb_min_v: u16,
 
     // ── Hover Styles ───────────────────────────────────────────────────
     /// Close button hover style.
@@ -431,6 +456,13 @@ impl Theme {
             scrollbar_track_inactive: Style::default().fg(Color::DarkGray).bg(Color::Blue),
             scrollbar_thumb_inactive: Style::default().fg(Color::Gray).bg(Color::Blue),
             scrollbar_arrows_inactive: Style::default().fg(Color::Gray).bg(Color::Blue),
+            // Disabled (content fits, nothing to scroll): muted like inactive.
+            scrollbar_track_disabled: Style::default().fg(Color::DarkGray).bg(Color::Blue),
+            scrollbar_thumb_disabled: Style::default().fg(Color::Gray).bg(Color::Blue),
+            scrollbar_arrows_disabled: Style::default().fg(Color::Gray).bg(Color::Blue),
+            scrollbar_inactive: ScrollbarInactive::Dim,
+            scrollbar_thumb_min_h: 1,
+            scrollbar_thumb_min_v: 1,
 
             // ── Hover ──────────────────────────────────────────────────
             window_close_button_hover: Style::default()
@@ -810,6 +842,9 @@ mod tests {
             ("scrollbar_track_inactive", t.scrollbar_track_inactive),
             ("scrollbar_thumb_inactive", t.scrollbar_thumb_inactive),
             ("scrollbar_arrows_inactive", t.scrollbar_arrows_inactive),
+            ("scrollbar_track_disabled", t.scrollbar_track_disabled),
+            ("scrollbar_thumb_disabled", t.scrollbar_thumb_disabled),
+            ("scrollbar_arrows_disabled", t.scrollbar_arrows_disabled),
         ];
 
         for (name, style) in styles {

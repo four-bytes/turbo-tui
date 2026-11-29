@@ -58,7 +58,73 @@ use turbo_tui::{
 /// Theme at index `i` in the sorted registry gets command `CM_THEME_BASE + i`.
 const CM_THEME_BASE: u16 = 1060;
 
+/// Command-line options for the optional web host.
+///
+/// The fields only exist with the `web` feature; without it [`Self::parse`] is
+/// a no-op so the demo's behaviour is unchanged.
+struct WebOptions {
+    #[cfg(feature = "web")]
+    token: Option<String>,
+    #[cfg(feature = "web")]
+    control: bool,
+    #[cfg(feature = "web")]
+    port: u16,
+}
+
+#[cfg(feature = "web")]
+impl WebOptions {
+    /// Parses `--web-token`, `--web-control` and `--web-port` from the
+    /// process arguments. Every other argument is ignored. A malformed port or
+    /// a missing value prints a clear error and exits non-zero.
+    fn parse() -> Self {
+        let mut options = Self {
+            token: None,
+            control: false,
+            port: turbo_tui::web::host::DEFAULT_WEB_PORT,
+        };
+        let mut args = std::env::args().skip(1);
+        while let Some(arg) = args.next() {
+            match arg.as_str() {
+                "--web-token" => match args.next() {
+                    Some(value) => options.token = Some(value),
+                    None => exit_with_flags_error("--web-token requires a value"),
+                },
+                "--web-control" => options.control = true,
+                "--web-port" => match args.next() {
+                    Some(value) => match value.parse::<u16>() {
+                        Ok(port) => options.port = port,
+                        Err(_) => exit_with_flags_error(&format!(
+                            "invalid --web-port {value:?}: expected an integer 0-65535"
+                        )),
+                    },
+                    None => exit_with_flags_error("--web-port requires a value"),
+                },
+                _ => {}
+            }
+        }
+        options
+    }
+}
+
+#[cfg(not(feature = "web"))]
+impl WebOptions {
+    /// No web feature: the demo parses no arguments and starts no host.
+    fn parse() -> Self {
+        Self {}
+    }
+}
+
+#[cfg(feature = "web")]
+fn exit_with_flags_error(message: &str) -> ! {
+    eprintln!("error: {message}");
+    std::process::exit(2);
+}
+
 fn main() -> io::Result<()> {
+    // Parse web flags before entering raw mode so a malformed value fails
+    // cleanly without leaving the terminal in the alternate screen.
+    let web_options = WebOptions::parse();
+
     // Setup terminal
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -67,7 +133,7 @@ fn main() -> io::Result<()> {
     let mut terminal = Terminal::new(io::stdout(), width, height);
 
     // Run app
-    let result = run_app(&mut terminal);
+    let result = run_app(&mut terminal, &web_options);
 
     // Restore terminal
     terminal.show_cursor()?;
@@ -78,20 +144,130 @@ fn main() -> io::Result<()> {
     result
 }
 
-fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
+/// Starts the web host and prints the one-time startup block to `stderr`.
+#[cfg(feature = "web")]
+fn start_web_host(
+    options: &WebOptions,
+    width: u16,
+    height: u16,
+) -> io::Result<(
+    turbo_tui::web::host::WebHost,
+    turbo_tui::web::host::WebBridge,
+)> {
+    use turbo_tui::web::host::{current_skin, WebConfig, WebHost};
+    let config = WebConfig::localhost(options.port)
+        .with_control(options.control)
+        .with_token(options.token.as_deref().unwrap_or_default())
+        .with_skin(current_skin())
+        .with_desktop(width, height);
+    let (host, bridge) = WebHost::start(config)
+        .map_err(|error| io::Error::other(format!("failed to start web host: {error}")))?;
+
+    eprintln!("[web] Dual UI ready: {}", host.url());
+    eprintln!("[web] token: {}", host.token());
+    if options.control {
+        eprintln!("[web] role: control");
+    } else {
+        eprintln!("[web] role: read-only (pass --web-control to allow browser input)");
+    }
+    Ok((host, bridge))
+}
+
+/// Publishes the frame the terminal just drew to every browser client.
+#[cfg(feature = "web")]
+fn publish_web(
+    app: &mut turbo_tui::application::Application,
+    bridge: &turbo_tui::web::host::WebBridge,
+) {
+    bridge.publish(app.record_frame(turbo_tui::web::protocol::BaseMetric::default()));
+}
+
+/// Applies the command a menu or status-bar click left unhandled.
+fn handle_menu_command(app: &mut Application, theme_names: &[String]) {
+    let Some(cmd) = app.take_unhandled_command() else {
+        return;
+    };
+    if cmd == CM_NEXT_THEME {
+        // StatusBar "F2 Theme" click → cycle theme
+        let _ = theme::cycle_next_registered();
+    } else if cmd >= CM_THEME_BASE {
+        // Dynamic theme selection from the Window menu
+        let idx = (cmd - CM_THEME_BASE) as usize;
+        if let Some(name) = theme_names.get(idx) {
+            let _ = theme::set_by_name(name);
+        }
+    }
+}
+
+/// Reflects the hovered link in the status bar and opens activated links
+/// through the platform handler. Both plain click and Ctrl+click activate by
+/// default.
+fn handle_open_links(app: &mut Application) {
+    app.set_status_hint(app.hovered_link().map(ToString::to_string));
+    if let Some(target) = app.take_open_link() {
+        match target {
+            LinkTarget::Url(url) => match open_url(&url) {
+                Ok(()) => app.set_status_hint(Some(format!("opened {url}"))),
+                Err(error) => {
+                    app.set_status_hint(Some(format!("open failed: {error}")));
+                }
+            },
+            other => app.set_status_hint(Some(format!("internal link: {other}"))),
+        }
+    }
+}
+
+/// Applies browser input, redraws once and publishes the frame.
+///
+/// Returns `false` when the browser quit the application (`Alt+X` / `CM_QUIT`),
+/// which makes the event loop exit exactly like the terminal path.
+#[cfg(feature = "web")]
+fn handle_web_input(
+    app: &mut Application,
+    terminal: &mut Terminal<io::Stdout>,
+    bridge: &turbo_tui::web::host::WebBridge,
+) -> io::Result<bool> {
+    let events = bridge.drain_input();
+    if events.is_empty() {
+        return Ok(true);
+    }
+    for mut event in events {
+        app.dispatch(&mut event);
+    }
     let (width, height) = terminal.size();
+    app.invalidate_rect(Rect::new(0, 0, width, height));
+    terminal.set_cursor_style(app.cursor_style());
+    terminal.draw(|buf| app.draw(&mut CellCanvas::new(buf)))?;
+    publish_web(app, bridge);
+    handle_open_links(app);
+    Ok(app.is_running())
+}
+
+fn run_app(terminal: &mut Terminal<io::Stdout>, web_options: &WebOptions) -> io::Result<()> {
+    #[cfg(not(feature = "web"))]
+    let _ = web_options;
+    let (width, height) = terminal.size();
+
+    // Start the optional web host before the first frame so every drawn frame
+    // is published from a live bridge. Without the feature nothing happens.
+    #[cfg(feature = "web")]
+    let (mut web_host, web_bridge) = start_web_host(web_options, width, height)?;
 
     // ── Theme initialization ───────────────────────────────────────────
     // 1. Register built-in Turbo Vision theme
     theme::init_builtin();
-    // 2. Load JSON themes from themes/ directory (relative to crate root, not CWD)
-    let themes_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("themes");
-    let themes_dir = themes_dir.as_path();
-    if themes_dir.exists() {
-        let report =
-            theme::load_themes_from_dir(themes_dir).expect("Failed to read themes/ directory");
-        if let Some(summary) = report.error_summary() {
-            panic!("Theme loading errors:\n{summary}");
+    // 2. Load JSON themes from themes/ directory (relative to crate root, not
+    // CWD) when the `json-themes` feature is enabled.
+    #[cfg(feature = "json-themes")]
+    {
+        let themes_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("themes");
+        let themes_dir = themes_dir.as_path();
+        if themes_dir.exists() {
+            let report =
+                theme::load_themes_from_dir(themes_dir).expect("Failed to read themes/ directory");
+            if let Some(summary) = report.error_summary() {
+                panic!("Theme loading errors:\n{summary}");
+            }
         }
     }
     // 3. Set initial theme (prefer "Dark" from JSON, fall back to "Turbo Vision")
@@ -121,6 +297,8 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
     // Draw once before entering the loop so the initial frame is visible.
     terminal.set_cursor_style(app.cursor_style());
     terminal.draw(|buf| app.draw(&mut CellCanvas::new(buf)))?;
+    #[cfg(feature = "web")]
+    publish_web(&mut app, &web_bridge);
 
     // Target frame budget (~60 fps). When a burst of events is pending, the
     // whole queue is drained and dispatched as one batch, then a single frame
@@ -131,6 +309,13 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
     let mut sampler = SystemSampler::new();
 
     loop {
+        // Drain browser input first so a command from the web UI is handled
+        // before this iteration samples or blocks for terminal events.
+        #[cfg(feature = "web")]
+        if !handle_web_input(&mut app, terminal, &web_bridge)? {
+            break;
+        }
+
         // Sample /proc at the rate the monitor widgets ask for (bounded to
         // 100 ms..1 s). A wider window reports a smaller x step per column, so
         // the same 60 s timeline gains samples instead of stretched ones. The
@@ -143,6 +328,8 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
             sampler.sample(&mut app);
             terminal.set_cursor_style(app.cursor_style());
             terminal.draw(|buf| app.draw(&mut CellCanvas::new(buf)))?;
+            #[cfg(feature = "web")]
+            publish_web(&mut app, &web_bridge);
         }
 
         // Block for the first event (also the idle poll interval).
@@ -173,7 +360,11 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
                             let _ = theme::cycle_next_registered();
                         }
                     }
-                    event::Event::Resize(w, h) => terminal.resize(*w, *h)?,
+                    event::Event::Resize(w, h) => {
+                        terminal.resize(*w, *h)?;
+                        #[cfg(feature = "web")]
+                        web_bridge.set_desktop(*w, *h);
+                    }
                     _ => {}
                 }
             }
@@ -186,38 +377,17 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
             app.handle_crossterm_events(&events);
 
             // Reflect the hovered link in the status bar and open activated
-            // links through the platform handler. Both plain click and
-            // Ctrl+click activate by default.
-            app.set_status_hint(app.hovered_link().map(ToString::to_string));
-            if let Some(target) = app.take_open_link() {
-                match target {
-                    LinkTarget::Url(url) => match open_url(&url) {
-                        Ok(()) => app.set_status_hint(Some(format!("opened {url}"))),
-                        Err(error) => {
-                            app.set_status_hint(Some(format!("open failed: {error}")));
-                        }
-                    },
-                    other => app.set_status_hint(Some(format!("internal link: {other}"))),
-                }
-            }
+            // links through the platform handler.
+            handle_open_links(&mut app);
 
             // Handle commands from menu
-            if let Some(cmd) = app.take_unhandled_command() {
-                if cmd == CM_NEXT_THEME {
-                    // StatusBar "F2 Theme" click → cycle theme
-                    let _ = theme::cycle_next_registered();
-                } else if cmd >= CM_THEME_BASE {
-                    // Dynamic theme selection from Window menu
-                    let idx = (cmd - CM_THEME_BASE) as usize;
-                    if let Some(name) = theme_names.get(idx) {
-                        let _ = theme::set_by_name(name);
-                    }
-                }
-            }
+            handle_menu_command(&mut app, &theme_names);
 
             // Draw exactly once for the whole batch.
             terminal.set_cursor_style(app.cursor_style());
             terminal.draw(|buf| app.draw(&mut CellCanvas::new(buf)))?;
+            #[cfg(feature = "web")]
+            publish_web(&mut app, &web_bridge);
 
             // Enforce the frame cap: sleep whatever is left of the budget.
             if let Some(remaining) = frame_budget.checked_sub(frame_start.elapsed()) {
@@ -229,6 +399,9 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
             break;
         }
     }
+
+    #[cfg(feature = "web")]
+    web_host.shutdown();
 
     Ok(())
 }

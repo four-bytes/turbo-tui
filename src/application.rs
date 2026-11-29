@@ -591,6 +591,10 @@ impl Application {
     /// of the per-layer diff engine, so the same frame can be published to any
     /// number of clients.
     ///
+    /// The recording pass always needs complete layers, so it temporarily
+    /// clears the dirty rectangle and restores it afterwards; a web publish
+    /// therefore never forces the terminal into a full redraw.
+    ///
     /// [`RecordingCanvas`]: crate::web::recording::RecordingCanvas
     /// [`Frame`]: crate::web::protocol::Frame
     #[cfg(feature = "web")]
@@ -600,7 +604,9 @@ impl Application {
     ) -> crate::web::protocol::Frame {
         let area = self.desktop.bounds();
         let mut canvas = crate::web::recording::RecordingCanvas::new(area, base_metric);
+        let dirty = self.dirty_rect;
         let cursor = self.draw(&mut canvas);
+        self.dirty_rect = dirty;
         canvas.finish(self.wm_state(), cursor)
     }
 

@@ -554,3 +554,46 @@ details open; v1 settles them as follows. All are additive within `protocol: 1`.
     transport and latency against. A 200 × 50 editor layer will be larger
     (whole-layer replacement is the ADR's known trade-off); the v2
     `layer_patch` capability remains the documented escape hatch.
+
+## Addendum (#43) — decisions implemented by the host and client
+
+The axum/WebSocket host (`src/web/host.rs`), the embedded browser client
+(`web/dist/`) and Stage L security are implemented behind feature `web`. The
+following details were open or differ from the sketch above; all are additive
+within `protocol: 1`.
+
+1. **Token transport is a WebSocket subprotocol entry**, `token.<token>`,
+   alongside `Authorization: Bearer` for CLI clients. The browser `WebSocket`
+   API cannot set headers, and the token must never be in a URL (history,
+   referrer, access logs). The server selects the subprotocol `turbo-tui.v1`
+   and compares the token in constant time.
+2. **`welcome.client` and `desktop` on `snapshot`/`wm` are additive v1 fields.**
+   `welcome.client` carries the connection's own id (so a client can tell
+   whether it holds the lease); `snapshot.desktop` and `wm.desktop` are
+   `Option<CellSize>`, so a terminal resize reaches clients through deltas.
+3. **The host runs its own Tokio runtime thread; the terminal loop stays
+   sync.** The UI thread never touches a socket: it publishes frames through a
+   `watch` slot (latest-frame-wins) and drains mapped input from a channel, so
+   the three-phase dispatch stays sequential and lock-free.
+4. **One controller lease**, granted to the first control-enabled connection
+   (`--web-control`), released on disconnect and broadcast via a `controller`
+   message. Viewer input is dropped server-side with `error code=read_only`.
+5. **`record_frame` preserves the application dirty rect.** The recording pass
+   draws the full desktop (v1 layers are complete by construction) but saves
+   and restores the terminal's partial-invalidation rectangle, so web
+   recording never widens the terminal repaint.
+6. **The client stack is plain ES2022 JavaScript (this ADR's Q9 option b)**,
+   not TypeScript: `web/dist/` is the source of truth, checked with
+   `deno check`/`lint`/`fmt` only, and embedded with `include_bytes!`, so the
+   Rust build never needs Deno and no Node toolchain exists anywhere.
+7. **Measured over a real WebSocket** (loopback, `tests/web_host.rs`): one
+   keystroke **1,322 bytes** (one `layer` + one `cursor`), one window drag
+   **1,587 bytes** (one `wm` + one `layer`) — the #42 in-process baseline is
+   1,322 / 1,556, so the baseline keystroke figure coincides with the measured
+   value and the envelope adds a few bytes to the drag (repeated runs vary by a
+   few bytes as `seq` grows in decimal digits: 1,322–1,323 and 1,587–1,590).
+   Loopback `ping`→`pong`
+   latency p50 **0.589 ms** (20 pings, 197 ms cadence; max 4.262 ms). The
+   ssh-tunnel latency is **not measured** — the build machine has no sshd
+   (`Connection refused`) — and is documented as a reproduction procedure in
+   `docs/WEB-HOST.md` instead of a number.

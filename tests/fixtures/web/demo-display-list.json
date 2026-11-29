@@ -1,5 +1,9 @@
 {
   "cursor": null,
+  "desktop": {
+    "cols": 100,
+    "rows": 30
+  },
   "layers": [
     {
       "id": 0,

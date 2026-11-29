@@ -56,6 +56,17 @@ impl DiffEngine {
         self.seq
     }
 
+    /// Builds an out-of-band message (`error`, `pong`, `controller`) on this
+    /// engine's sequence.
+    ///
+    /// The host uses this so every message written on one connection shares a
+    /// single monotonic `seq`, whether it came from a diff or from the session
+    /// logic.
+    pub fn message(&mut self, kind: ServerKind) -> ServerMessage {
+        let seq = self.next_seq();
+        ServerMessage::new(seq, kind)
+    }
+
     /// Records the current revision of a layer id (used by tests/fixtures).
     #[must_use]
     pub fn rev(&self, id: u64) -> Option<u64> {
@@ -86,6 +97,7 @@ impl DiffEngine {
                     windows: frame.wm.windows.clone(),
                     focus: frame.wm.focus,
                     controller: frame.wm.controller,
+                    desktop: Some(frame.desktop),
                 },
             ));
         }
@@ -124,14 +136,30 @@ impl DiffEngine {
         }
 
         if previous.cursor != frame.cursor {
-            if let Some(cursor) = &frame.cursor {
-                let seq = self.next_seq();
-                messages.push(ServerMessage::new(
-                    seq,
-                    ServerKind::Cursor {
-                        cursor: cursor.clone(),
-                    },
-                ));
+            match &frame.cursor {
+                Some(cursor) => {
+                    let seq = self.next_seq();
+                    messages.push(ServerMessage::new(
+                        seq,
+                        ServerKind::Cursor {
+                            cursor: cursor.clone(),
+                        },
+                    ));
+                }
+                None => {
+                    // The cursor vanished (e.g. focus left the editor): tell the
+                    // browser to hide the caret at its last known position so no
+                    // stale cursor stays on screen.
+                    if let Some(previous_cursor) = &previous.cursor {
+                        let mut hidden = previous_cursor.clone();
+                        hidden.visible = false;
+                        let seq = self.next_seq();
+                        messages.push(ServerMessage::new(
+                            seq,
+                            ServerKind::Cursor { cursor: hidden },
+                        ));
+                    }
+                }
             }
         }
 
@@ -177,6 +205,7 @@ impl DiffEngine {
                 wm: frame.wm.clone(),
                 layers,
                 cursor: frame.cursor.clone(),
+                desktop: Some(frame.desktop),
             },
         )]
     }
@@ -243,8 +272,8 @@ impl<T> LatestFrame<T> {
 mod tests {
     use super::*;
     use crate::web::protocol::{
-        BaseMetric, CellPos, CellRect, CellSize, Layer, Op, PixelRect, WindowMode, WindowState,
-        WireOffset, WireOrigin, WireStyle, WmState,
+        BaseMetric, CellPos, CellRect, CellSize, CursorState, Layer, Op, PixelPos, PixelRect,
+        WindowMode, WindowState, WireOffset, WireOrigin, WireStyle, WmState,
     };
 
     fn wm(bounds: CellRect) -> WmState {
@@ -490,6 +519,44 @@ mod tests {
         all.sort_unstable();
         assert_eq!(all, sorted);
         assert!(all.windows(2).all(|w| w[0] < w[1]));
+    }
+
+    #[test]
+    fn test_cursor_hidden_when_it_disappears() {
+        let mut engine = DiffEngine::new();
+        let cursor = CursorState {
+            pos: PixelPos { x: 16, y: 32 },
+            shape: "bar".to_owned(),
+            visible: true,
+        };
+        let mut first = frame(
+            vec![layer(1, CellPos { x: 0, y: 0 }, "a")],
+            WmState::default(),
+        );
+        first.cursor = Some(cursor.clone());
+        engine.diff(&first);
+
+        let gone = frame(
+            vec![layer(1, CellPos { x: 0, y: 0 }, "a")],
+            WmState::default(),
+        );
+        assert!(gone.cursor.is_none());
+        let messages = engine.diff(&gone);
+        assert_eq!(messages.len(), 1, "only the hidden cursor is sent");
+        match &messages[0].kind {
+            ServerKind::Cursor { cursor: hidden } => {
+                assert!(
+                    !hidden.visible,
+                    "a disappearing cursor must be marked hidden"
+                );
+                assert_eq!(hidden.pos, cursor.pos, "keep the last known position");
+                assert_eq!(hidden.shape, cursor.shape, "keep the last known shape");
+            }
+            other => panic!("expected a cursor message, got {other:?}"),
+        }
+
+        // `None` staying `None` emits nothing on the next diff.
+        assert!(engine.diff(&gone).is_empty());
     }
 
     #[test]

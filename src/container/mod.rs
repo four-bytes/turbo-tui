@@ -21,6 +21,7 @@ use crate::view::{
 };
 use std::any::Any;
 use std::cmp::Ordering;
+use std::collections::HashMap;
 
 /// Container view that manages child views with Z-order and three-phase event dispatch.
 ///
@@ -41,6 +42,12 @@ use std::cmp::Ordering;
 pub struct Container {
     base: ViewBase,
     children: Vec<Box<dyn View>>,
+    /// Per-child layout anchors, keyed by [`ViewId`].
+    ///
+    /// The anchor keeps the rectangle a child had at a known container size so
+    /// per-edge [`GrowMode`] flags can be re-applied from it instead of from the
+    /// current (possibly clamped) rectangle. See [`ChildLayout`].
+    layout: HashMap<ViewId, ChildLayout>,
     /// Index of the currently focused child, if any.
     focused: Option<usize>,
 }
@@ -57,6 +64,7 @@ impl Container {
         Self {
             base,
             children: Vec::new(),
+            layout: HashMap::new(),
             focused: None,
         }
     }
@@ -72,7 +80,16 @@ impl Container {
         let id = child.id();
         let gb = self.base.bounds();
         let cb = child.bounds();
-        child.set_bounds(Rect::new(gb.x + cb.x, gb.y + cb.y, cb.width, cb.height));
+        let abs = Rect::new(gb.x + cb.x, gb.y + cb.y, cb.width, cb.height);
+        child.set_bounds(abs);
+        self.layout.insert(
+            id,
+            ChildLayout {
+                rel: Rect::new(cb.x, cb.y, cb.width, cb.height),
+                size: (gb.width, gb.height),
+                last: abs,
+            },
+        );
         let can_focus = child.can_focus();
         self.children.push(child);
 
@@ -105,6 +122,7 @@ impl Container {
         }
         let removed = self.children.remove(index);
         // Adjust focused index
+        self.layout.remove(&removed.id());
         match self.focused {
             Some(f) if f == index => self.focused = None,
             Some(f) if f > index => self.focused = Some(f - 1),
@@ -343,20 +361,54 @@ fn clamp_u16(value: i32) -> u16 {
     value.clamp(0, i32::from(u16::MAX)) as u16
 }
 
-/// Apply per-edge grow flags to a child rectangle.
+/// Layout anchor of one child, used by [`Container::set_bounds`].
 ///
-/// A child is always translated by the container origin delta `(dx, dy)`.
-/// `dw`/`dh` are the container size deltas. The low-edge and high-edge flags of
-/// an axis are applied independently: a low flag moves the origin and shrinks
-/// the size, a high flag grows the size. A child with both flags per axis (e.g.
-/// [`GrowMode::GROW_ALL`]) therefore keeps its size and translates with the
-/// resize (Turbo Vision `gfGrowAll`); content views that should fill use
+/// Per-edge [`GrowMode`] flags are applied to the anchor rectangle and the
+/// container size the anchor was taken at, not incrementally to the child's
+/// current rectangle. Incremental growth loses the child's intended size when
+/// the container shrinks past it: the size clamps to zero, and the next grow
+/// adds the full delta again, so the child ends up larger than its container.
+/// A chart inside a window interior then lays out for a bigger area than the
+/// visible one and its content is clipped at the window edge (#93).
+#[derive(Debug, Clone, Copy)]
+struct ChildLayout {
+    /// Child rectangle relative to the container origin when the anchor was taken.
+    rel: Rect,
+    /// Container `(width, height)` the anchor was taken at.
+    size: (u16, u16),
+    /// Absolute rectangle last written to the child, to detect external moves.
+    last: Rect,
+}
+
+/// Rectangle of `rect` relative to `container`'s origin.
+fn relative_to(rect: Rect, container: Rect) -> Rect {
+    Rect::new(
+        rect.x.saturating_sub(container.x),
+        rect.y.saturating_sub(container.y),
+        rect.width,
+        rect.height,
+    )
+}
+
+/// Applies per-edge grow flags to an anchor rectangle for a container that
+/// changed from `base` to `new` size.
+///
+/// The result is the child rectangle **relative** to the container origin, so
+/// translating the container moves every child without touching its anchor.
+///
+/// The low-edge and high-edge flags of an axis are applied independently: a low
+/// flag moves the origin and shrinks the size, a high flag grows the size. A
+/// child with both flags per axis (e.g. [`GrowMode::GROW_ALL`]) therefore keeps
+/// its size and translates with the resize (Turbo Vision `gfGrowAll`); content
+/// views that should fill use
 /// [`GrowMode::GROW_HI_X`]`|`[`GrowMode::GROW_HI_Y`].
-fn grow_child_bounds(child: Rect, mode: GrowMode, dx: i32, dy: i32, dw: i32, dh: i32) -> Rect {
-    let mut x = i32::from(child.x) + dx;
-    let mut y = i32::from(child.y) + dy;
-    let mut w = i32::from(child.width);
-    let mut h = i32::from(child.height);
+fn grow_child_bounds(anchor: Rect, base: (u16, u16), new: (u16, u16), mode: GrowMode) -> Rect {
+    let mut x = i32::from(anchor.x);
+    let mut y = i32::from(anchor.y);
+    let mut w = i32::from(anchor.width);
+    let mut h = i32::from(anchor.height);
+    let dw = i32::from(new.0) - i32::from(base.0);
+    let dh = i32::from(new.1) - i32::from(base.1);
 
     if mode.contains(GrowMode::GROW_LO_X) {
         x += dw;
@@ -432,31 +484,60 @@ impl View for Container {
     /// Every child is translated by the origin delta. Size changes are applied
     /// according to each child's [`GrowMode`]: per-edge flags stretch or anchor
     /// the view, [`GrowMode::GROW_REL`] maps it proportionally to the new
-    /// container rectangle. A child is only updated when its rectangle actually
-    /// changes.
+    /// container rectangle. Growth is computed from the child's [`ChildLayout`]
+    /// anchor, so shrinking a container below a child's extent and growing it
+    /// back restores the child exactly instead of overshooting. A child that was
+    /// moved or resized from outside becomes its own new anchor. A child is only
+    /// updated when its rectangle actually changes.
     fn set_bounds(&mut self, bounds: Rect) {
         let old = self.base.bounds();
         self.base.set_bounds(bounds);
 
-        let dx = i32::from(bounds.x) - i32::from(old.x);
-        let dy = i32::from(bounds.y) - i32::from(old.y);
-        let dw = i32::from(bounds.width) - i32::from(old.width);
-        let dh = i32::from(bounds.height) - i32::from(old.height);
-
-        if dx == 0 && dy == 0 && dw == 0 && dh == 0 {
+        if old == bounds {
             return;
         }
 
+        let old_size = (old.width, old.height);
+        let new_size = (bounds.width, bounds.height);
+        let layouts = &mut self.layout;
+
         for child in &mut self.children {
             let cb = child.bounds();
+            let entry = layouts.entry(child.id()).or_insert(ChildLayout {
+                rel: relative_to(cb, old),
+                size: old_size,
+                last: cb,
+            });
+            // A child changed outside the layout (e.g. `set_bounds` on the view
+            // itself) defines a new anchor; its current rectangle is the intent.
+            if cb != entry.last {
+                entry.rel = relative_to(cb, old);
+                entry.size = old_size;
+            }
+
             let mode = child.grow_mode();
-            let new_rect = if mode.contains(GrowMode::GROW_REL) {
+            // Proportional children map from their current rectangle; a
+            // container with no old extent falls back to per-edge growth.
+            let mapped = if mode.contains(GrowMode::GROW_REL) {
                 relative_child_bounds(cb, old, bounds)
-                    .unwrap_or_else(|| grow_child_bounds(cb, mode, dx, dy, dw, dh))
             } else {
-                grow_child_bounds(cb, mode, dx, dy, dw, dh)
+                None
+            };
+            let new_rect = if let Some(mapped) = mapped {
+                entry.rel = relative_to(mapped, bounds);
+                entry.size = new_size;
+                mapped
+            } else {
+                let rel = grow_child_bounds(entry.rel, entry.size, new_size, mode);
+                Rect::new(
+                    bounds.x.saturating_add(rel.x),
+                    bounds.y.saturating_add(rel.y),
+                    rel.width,
+                    rel.height,
+                )
             };
 
+            entry.last = new_rect;
             if new_rect != cb {
                 child.set_bounds(new_rect);
             }
@@ -742,6 +823,83 @@ mod tests {
         assert_eq!(after.y, before.y);
         assert_eq!(after.width, before.width + 20);
         assert_eq!(after.height, before.height + 10);
+    }
+
+    #[test]
+    fn test_container_regrow_after_undersized_shrink_restores_child() {
+        // A chart-like child that fills its container: shrinking the container
+        // below the child's height clamps the child to zero. Growing back must
+        // restore the original size instead of adding the full delta again (#93).
+        let mut group = Container::new(Rect::new(0, 0, 50, 14));
+        let id = group.add(Box::new(TestView::with_grow_mode(
+            Rect::new(1, 4, 49, 6),
+            GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y,
+        )));
+        let before = group.child_by_id(id).unwrap().bounds();
+
+        group.set_bounds(Rect::new(0, 0, 50, 6));
+        let clamped = group.child_by_id(id).unwrap().bounds();
+        assert_eq!(clamped.height, 0, "the child must clamp at the container");
+
+        group.set_bounds(Rect::new(0, 0, 50, 14));
+        assert_eq!(
+            group.child_by_id(id).unwrap().bounds(),
+            before,
+            "regrowing must restore the anchored rectangle, not overshoot"
+        );
+    }
+
+    #[test]
+    fn test_container_shrink_to_zero_regrow_is_exact_both_axes() {
+        let mut group = Container::new(Rect::new(0, 0, 50, 14));
+        let id = group.add(Box::new(TestView::with_grow_mode(
+            Rect::new(1, 4, 49, 6),
+            GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y,
+        )));
+        let before = group.child_by_id(id).unwrap().bounds();
+
+        group.set_bounds(Rect::new(0, 0, 0, 0));
+        group.set_bounds(Rect::new(0, 0, 50, 14));
+
+        assert_eq!(group.child_by_id(id).unwrap().bounds(), before);
+    }
+
+    #[test]
+    fn test_container_regrow_keeps_bottom_pinned_child() {
+        // A bottom-pinned, fixed-height child (the demo sparkline) must return
+        // to its slot after the container is squeezed and restored.
+        let mut group = Container::new(Rect::new(0, 0, 50, 14));
+        let id = group.add(Box::new(TestView::with_grow_mode(
+            Rect::new(1, 10, 49, 4),
+            GrowMode::GROW_HI_X | GrowMode::GROW_LO_Y | GrowMode::GROW_HI_Y,
+        )));
+        let before = group.child_by_id(id).unwrap().bounds();
+
+        group.set_bounds(Rect::new(0, 0, 50, 3));
+        group.set_bounds(Rect::new(0, 0, 50, 14));
+
+        assert_eq!(group.child_by_id(id).unwrap().bounds(), before);
+    }
+
+    #[test]
+    fn test_container_external_child_bounds_become_new_anchor() {
+        // A view resized from outside the container is the new intent: the next
+        // container resize applies its deltas to that rectangle.
+        let mut group = Container::new(Rect::new(0, 0, 40, 20));
+        let id = group.add(Box::new(TestView::with_grow_mode(
+            Rect::new(2, 2, 10, 4),
+            GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y,
+        )));
+        group
+            .child_by_id_mut(id)
+            .unwrap()
+            .set_bounds(Rect::new(2, 2, 20, 4));
+
+        group.set_bounds(Rect::new(0, 0, 60, 20));
+
+        let after = group.child_by_id(id).unwrap().bounds();
+        assert_eq!(after.width, 40, "growth must start from the new width");
+        assert_eq!(after.height, 4);
     }
 
     #[test]

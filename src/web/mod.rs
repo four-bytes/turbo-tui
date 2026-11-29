@@ -23,6 +23,7 @@ pub mod host;
 pub mod input;
 pub mod protocol;
 pub mod recording;
+pub mod reference;
 
 pub use diff::{DiffEngine, LatestFrame};
 pub use host::{
@@ -34,3 +35,4 @@ pub use protocol::{
     PROTOCOL_VERSION,
 };
 pub use recording::RecordingCanvas;
+pub use reference::render_frame;

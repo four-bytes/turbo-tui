@@ -638,6 +638,11 @@ impl Application {
     /// clears the dirty rectangle and restores it afterwards; a web publish
     /// therefore never forces the terminal into a full redraw.
     ///
+    /// The recording surface is the full screen, not the desktop area: the menu
+    /// and status bars are layers too, so the surface must own their rows
+    /// (otherwise both bars are clipped away and the announced desktop size is
+    /// short by two rows).
+    ///
     /// [`RecordingCanvas`]: crate::web::recording::RecordingCanvas
     /// [`Frame`]: crate::web::protocol::Frame
     #[cfg(feature = "web")]
@@ -645,7 +650,7 @@ impl Application {
         &mut self,
         base_metric: crate::web::protocol::BaseMetric,
     ) -> crate::web::protocol::Frame {
-        let area = self.desktop.bounds();
+        let area = self.screen_size;
         let mut canvas = crate::web::recording::RecordingCanvas::new(area, base_metric);
         let dirty = self.dirty_rect;
         let cursor = self.draw(&mut canvas);

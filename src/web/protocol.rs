@@ -15,7 +15,10 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::canvas::{FrameSpec, Gadget, GadgetState, ScrollHover, ScrollSpec};
+use crate::canvas::{
+    Direction, FrameGadgets, FrameKind, FrameScrollbars, FrameSpec, Gadget, GadgetState,
+    Orientation, ScrollHover, ScrollSpec,
+};
 use crate::core::{Color, Modifier, PixelOffset, Position, Rect, Style};
 use crate::data::{
     ChartKind, ChartSpec, GaugeSpec, GaugeStyle, Point, Series, Severity, SparkStyle, Threshold,
@@ -563,6 +566,95 @@ impl From<&ScrollSpec> for ScrollSpecWire {
     }
 }
 
+// Reverse conversions are used by the headless reference decoder, which
+// replays a recorded frame through the same cell skin as the terminal.
+
+impl From<FrameKindWire> for FrameKind {
+    fn from(k: FrameKindWire) -> Self {
+        match k {
+            FrameKindWire::Window => Self::Window,
+            FrameKindWire::Dialog => Self::Dialog,
+            FrameKindWire::Single => Self::Single,
+        }
+    }
+}
+
+impl From<GadgetStateWire> for GadgetState {
+    fn from(s: GadgetStateWire) -> Self {
+        match s {
+            GadgetStateWire::Normal => Self::Normal,
+            GadgetStateWire::Hover => Self::Hover,
+            GadgetStateWire::Pressed => Self::Pressed,
+        }
+    }
+}
+
+impl From<GadgetWire> for Gadget {
+    fn from(g: GadgetWire) -> Self {
+        match g {
+            GadgetWire::Close => Self::Close,
+            GadgetWire::Zoom => Self::Zoom,
+            GadgetWire::Depth => Self::Depth,
+            GadgetWire::Size => Self::Size,
+            // The wire carries the arrow glyph without its direction; the cell
+            // skin only uses the direction for the glyph shape.
+            GadgetWire::Arrow => Self::Arrow(Direction::Up),
+        }
+    }
+}
+
+impl From<OrientationWire> for Orientation {
+    fn from(o: OrientationWire) -> Self {
+        match o {
+            OrientationWire::Vertical => Self::Vertical,
+            OrientationWire::Horizontal => Self::Horizontal,
+        }
+    }
+}
+
+impl From<ScrollHoverWire> for ScrollHover {
+    fn from(h: ScrollHoverWire) -> Self {
+        match h {
+            ScrollHoverWire::None => Self::None,
+            ScrollHoverWire::Start => Self::Start,
+            ScrollHoverWire::End => Self::End,
+            ScrollHoverWire::Track => Self::Track,
+            ScrollHoverWire::Thumb => Self::Thumb,
+        }
+    }
+}
+
+impl From<&ScrollSpecWire> for ScrollSpec {
+    fn from(s: &ScrollSpecWire) -> Self {
+        Self {
+            position: s.position,
+            total: s.total,
+            visible: s.visible,
+            active: s.active,
+            hover: s.hover.into(),
+            dragging: s.dragging,
+        }
+    }
+}
+
+impl<'a> From<&'a FrameSpecWire> for FrameSpec<'a> {
+    fn from(s: &'a FrameSpecWire) -> Self {
+        Self {
+            title: &s.title,
+            kind: s.kind.into(),
+            active: s.active,
+            dragging: s.dragging,
+            gadgets: FrameGadgets {
+                close: s.close.map(GadgetState::from),
+                minimize: s.minimize.map(GadgetState::from),
+                maximize: s.maximize.map(GadgetState::from),
+                resize_grip: s.resize_grip.map(GadgetState::from),
+            },
+            scrollbars: FrameScrollbars::new(s.scrollbar_vertical, s.scrollbar_horizontal),
+        }
+    }
+}
+
 // ── Data widget payloads ────────────────────────────────────────────────────
 
 /// One sample.
@@ -936,6 +1028,9 @@ pub enum Op {
         spec: FrameSpecWire,
         /// Server-computed geometry.
         layout: FrameLayoutWire,
+        /// Layer-local base-pixel clip rectangle, when the draw was clipped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<PixelRect>,
     },
     /// A bevel.
     Bevel {
@@ -946,6 +1041,9 @@ pub enum Op {
         rect: PixelRect,
         /// Kind.
         bevel: BevelWire,
+        /// Layer-local base-pixel clip rectangle, when the draw was clipped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<PixelRect>,
     },
     /// A standalone gadget.
     Gadget {
@@ -958,6 +1056,9 @@ pub enum Op {
         gadget: GadgetWire,
         /// State.
         state: GadgetStateWire,
+        /// Layer-local base-pixel clip rectangle, when the draw was clipped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<PixelRect>,
     },
     /// A scrollbar.
     Scrollbar {
@@ -970,6 +1071,9 @@ pub enum Op {
         orientation: OrientationWire,
         /// Scroll description.
         spec: ScrollSpecWire,
+        /// Layer-local base-pixel clip rectangle, when the draw was clipped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<PixelRect>,
     },
     /// A chart, carried as data.
     Chart {
@@ -980,6 +1084,9 @@ pub enum Op {
         rect: PixelRect,
         /// Data.
         spec: ChartData,
+        /// Layer-local base-pixel clip rectangle, when the draw was clipped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<PixelRect>,
     },
     /// A gauge, carried as data.
     Gauge {
@@ -990,6 +1097,9 @@ pub enum Op {
         rect: PixelRect,
         /// Data.
         spec: GaugeData,
+        /// Layer-local base-pixel clip rectangle, when the draw was clipped.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<PixelRect>,
     },
 }
 
@@ -1634,6 +1744,7 @@ mod tests {
                         height: 160,
                     },
                     spec: (&chart()).into(),
+                    clip: None,
                 },
                 Op::Gauge {
                     id: Some(3),
@@ -1644,6 +1755,7 @@ mod tests {
                         height: 24,
                     },
                     spec: (&gauge()).into(),
+                    clip: None,
                 },
             ],
         }
@@ -1832,6 +1944,32 @@ mod tests {
         match ServerMessage::decode(snapshot).unwrap().kind {
             ServerKind::Snapshot { desktop, .. } => assert_eq!(desktop, None),
             other => panic!("expected snapshot, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_geometric_ops_default_missing_clip() {
+        // An old host that predates the `clip` field must still decode.
+        let chart = serde_json::json!({
+            "op": "chart",
+            "rect": {"x": 0, "y": 0, "width": 80, "height": 16},
+            "spec": {
+                "kind": "line",
+                "series": [],
+                "x_range": null,
+                "y_range": null,
+                "unit": "",
+                "x_unit": "",
+                "title": "",
+                "show_axes": false,
+                "show_legend": false,
+                "thresholds": [],
+                "spark_style": "bars"
+            }
+        });
+        match serde_json::from_value::<Op>(chart).unwrap() {
+            Op::Chart { clip, .. } => assert_eq!(clip, None),
+            other => panic!("expected a chart op, got {other:?}"),
         }
     }
 

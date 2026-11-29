@@ -30,7 +30,7 @@ use std::io;
 use std::time::{Duration, Instant};
 use turbo_tui::canvas::CellCanvas;
 use turbo_tui::core::{Link, LinkTarget, Modifier, Rect};
-use turbo_tui::data::{DataUpdate, GaugeSpec, Point, Series, Severity, Threshold};
+use turbo_tui::data::{DataUpdate, GaugeSpec, Point, Series, Severity, SparkStyle, Threshold};
 use turbo_tui::terminal::Terminal;
 use turbo_tui::view::Event;
 use turbo_tui::{
@@ -582,7 +582,8 @@ fn read_memory_usage() -> Option<(f64, f64, f64)> {
 /// height (`GROW_HI_X|GROW_HI_Y`), and the four-row sparkline grows in width and
 /// is pinned to the bottom with a fixed height (`GROW_HI_X|GROW_LO_Y|GROW_HI_Y`;
 /// `GROW_LO_Y` alone would shrink the height). The sparkline is tall enough for
-/// a braille band, so its trend uses the height as vertical resolution. The
+/// a multi-row bar band, so its trend uses the height as vertical resolution
+/// (stacked eighth-block bars). The
 /// minimum size keeps the full content height, so the layout cannot be squeezed
 /// into an overlap.
 fn add_monitor_window(app: &mut Application) {
@@ -616,6 +617,7 @@ fn add_monitor_window(app: &mut Application) {
     ));
     window.add(Box::new(
         Sparkline::new(Rect::new(1, 10, 49, 4))
+            .with_style(SparkStyle::Bars)
             .with_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_LO_Y | GrowMode::GROW_HI_Y)
             .with_data_key("monitor-mem-spark")
             .with_title("MEM history (60 s)")

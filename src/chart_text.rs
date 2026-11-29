@@ -10,7 +10,9 @@
 
 use crate::canvas::Canvas;
 use crate::core::{Rect, Style};
-use crate::data::{format_value, ChartKind, ChartSpec, GaugeSpec, GaugeStyle, Series, Severity};
+use crate::data::{
+    format_value, ChartKind, ChartSpec, GaugeSpec, GaugeStyle, Series, Severity, SparkStyle,
+};
 use crate::theme;
 
 /// Braille dot bit for each sub-cell position, indexed `[row][column]`.
@@ -484,14 +486,14 @@ fn draw_sparkline<C: Canvas + ?Sized>(canvas: &mut C, rect: Rect, spec: &ChartSp
         plot = Rect::new(rect.x, rect.y + 1, rect.width, rect.height - 1);
     }
 
-    let span = y_bounds.1 - y_bounds.0;
     let width = usize::from(plot.width);
     #[allow(clippy::cast_possible_truncation)]
     let series_count = u16::try_from(spec.series.len().max(1)).unwrap_or(u16::MAX);
     // A compact sparkline keeps one block row per series. When the widget is
-    // taller than that, every series gets a multi-row band drawn as braille,
-    // so the extra height adds vertical resolution (2 x 4 dots per cell)
-    // instead of leaving blank rows. Bands stay bottom-aligned, so growing the
+    // taller than that, every series gets a bottom-aligned multi-row band, so
+    // the extra height adds vertical resolution instead of leaving blank rows.
+    // The band is drawn as stacked bars (default) or as a braille polyline,
+    // selected by `spec.spark_style`. Bands stay bottom-aligned, so growing the
     // widget adds rows above the compact layout instead of shifting it.
     let band_height = (plot.height / series_count).max(1);
     let used_rows = band_height.saturating_mul(series_count).min(plot.height);
@@ -505,39 +507,134 @@ fn draw_sparkline<C: Canvas + ?Sized>(canvas: &mut C, rect: Rect, spec: &ChartSp
             continue;
         }
         if band_h == 1 {
-            let mut columns: Vec<Option<f64>> = vec![None; width];
-            for point in &series.points {
-                let col = map_column(point.x, x_bounds, width);
-                columns[col] = Some(point.y);
-            }
-            for (col, value) in columns.iter().enumerate() {
-                let Some(value) = value else {
-                    continue;
-                };
-                let fraction = if span <= 0.0 {
-                    0.0
-                } else {
-                    ((value - y_bounds.0) / span).clamp(0.0, 1.0)
-                };
-                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let level = (fraction * 8.0).round() as usize;
-                let glyph = SPARK_LEVELS[level.clamp(1, 8)];
-                let style = pens.severity(spec.severity_at(*value));
-                #[allow(clippy::cast_possible_truncation)]
-                canvas.put_char(plot.x + col as u16, band_y, glyph, style, clip);
-            }
+            draw_sparkline_row(
+                canvas, plot.x, band_y, width, spec, series, x_bounds, y_bounds, &pens, clip,
+            );
             continue;
         }
-        draw_sparkline_band(
-            canvas,
-            Rect::new(plot.x, band_y, plot.width, band_h),
-            spec,
-            series,
-            x_bounds,
-            y_bounds,
-            &pens,
-            clip,
-        );
+        match spec.spark_style {
+            SparkStyle::Bars => draw_sparkline_bars(
+                canvas,
+                Rect::new(plot.x, band_y, plot.width, band_h),
+                spec,
+                series,
+                x_bounds,
+                y_bounds,
+                &pens,
+                clip,
+            ),
+            SparkStyle::Line => draw_sparkline_band(
+                canvas,
+                Rect::new(plot.x, band_y, plot.width, band_h),
+                spec,
+                series,
+                x_bounds,
+                y_bounds,
+                &pens,
+                clip,
+            ),
+        }
+    }
+}
+
+/// Draws one compact block row of a single series (eighth blocks, one cell per
+/// x position).
+#[allow(clippy::too_many_arguments)]
+fn draw_sparkline_row<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    x: u16,
+    y: u16,
+    width: usize,
+    spec: &ChartSpec,
+    series: &Series,
+    x_bounds: (f64, f64),
+    y_bounds: (f64, f64),
+    pens: &Pens,
+    clip: Rect,
+) {
+    let span = y_bounds.1 - y_bounds.0;
+    let mut columns: Vec<Option<f64>> = vec![None; width];
+    for point in &series.points {
+        let col = map_column(point.x, x_bounds, width);
+        columns[col] = Some(point.y);
+    }
+    for (col, value) in columns.iter().enumerate() {
+        let Some(value) = value else {
+            continue;
+        };
+        let fraction = if span <= 0.0 {
+            0.0
+        } else {
+            ((value - y_bounds.0) / span).clamp(0.0, 1.0)
+        };
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let level = (fraction * 8.0).round() as usize;
+        let glyph = SPARK_LEVELS[level.clamp(1, 8)];
+        let style = pens.severity(spec.severity_at(*value));
+        #[allow(clippy::cast_possible_truncation)]
+        canvas.put_char(x + col as u16, y, glyph, style, clip);
+    }
+}
+
+/// Draws one series as stacked eighth-block bars filling a multi-row band.
+///
+/// Each row contributes eight levels, so a four-row band resolves 32 heights
+/// instead of the braille band's 16. Full blocks stack from the bottom and the
+/// topmost partial cell uses the matching eighth block (level 4 is `▄`). Every
+/// column keeps the threshold severity colour of its sample; cells above the
+/// bar keep the background pen.
+#[allow(
+    clippy::too_many_arguments,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss
+)]
+fn draw_sparkline_bars<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    band: Rect,
+    spec: &ChartSpec,
+    series: &Series,
+    x_bounds: (f64, f64),
+    y_bounds: (f64, f64),
+    pens: &Pens,
+    clip: Rect,
+) {
+    let width = usize::from(band.width);
+    let height = usize::from(band.height);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let span = y_bounds.1 - y_bounds.0;
+    let levels = height * 8;
+    let mut columns: Vec<Option<f64>> = vec![None; width];
+    for point in &series.points {
+        let col = map_column(point.x, x_bounds, width);
+        columns[col] = Some(point.y);
+    }
+    for (col, value) in columns.iter().enumerate() {
+        let Some(value) = value else {
+            continue;
+        };
+        let fraction = if span <= 0.0 {
+            0.0
+        } else {
+            ((value - y_bounds.0) / span).clamp(0.0, 1.0)
+        };
+        // A present sample always shows at least one eighth, matching the
+        // compact one-row rendering where zero draws `▁`.
+        let level = ((fraction * levels as f64).round() as usize).clamp(1, levels);
+        let style = pens.severity(spec.severity_at(*value));
+        let full = level / 8;
+        let partial = level % 8;
+        let x = band.x + col as u16;
+        for row in 0..full {
+            let y = band.bottom() - 1 - row as u16;
+            canvas.put_char(x, y, '█', style, clip);
+        }
+        if partial > 0 {
+            let y = band.bottom() - 1 - full as u16;
+            canvas.put_char(x, y, EIGHTHS_DOWN[partial], style, clip);
+        }
     }
 }
 
@@ -1199,7 +1296,7 @@ mod tests {
             .any(|y| (0..area.width).any(|x| warning.is_some_and(|pen| buffer[(x, y)].fg == pen)));
         assert!(
             coloured,
-            "multi-row braille band must keep the warning threshold pen {warning:?}: {:?}",
+            "multi-row sparkline band must keep the warning threshold pen {warning:?}: {:?}",
             (1..area.height)
                 .map(|y| (0..area.width)
                     .map(|x| buffer[(x, y)].symbol())

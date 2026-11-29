@@ -1685,6 +1685,38 @@ fn widest_rule_span_in_rows(
     best
 }
 
+/// True when any cell below `header_row` inside `region` shows a vertical block
+/// bar glyph (full `█` or an eighth block), proving the sparkline band is drawn.
+fn sparkline_has_block_bars(grid: &Grid, region: Rect80, header_row: u16) -> bool {
+    (header_row + 1..region.bottom()).any(|y| {
+        (region.x + 1..region.right()).any(|x| {
+            grid.cell(x, y).is_some_and(|cell| {
+                matches!(
+                    cell.symbol.as_str(),
+                    "█" | "▁" | "▂" | "▃" | "▄" | "▅" | "▆" | "▇"
+                )
+            })
+        })
+    })
+}
+
+/// Captures repeatedly until the MEM sparkline shows block bars.
+///
+/// The demo dispatches its first `/proc` sample one second after startup, so
+/// the sparkline title is visible before the series has data.
+fn wait_for_sparkline_bars(harness: &Harness) -> bool {
+    wait_until(Duration::from_secs(4), || {
+        let grid = harness.capture();
+        let Some(window) = grid.window_rect("System monitor") else {
+            return false;
+        };
+        let Some(header) = grid.find_text("MEM history (60 s)") else {
+            return false;
+        };
+        sparkline_has_block_bars(&grid, window, header.1)
+    })
+}
+
 #[test]
 #[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
 fn scenario_13_system_monitor_resize_widens_chart() {
@@ -1703,6 +1735,11 @@ fn scenario_13_system_monitor_resize_widens_chart() {
     assert!(
         harness.wait_for_text("MEM history (60 s)", REACTION_TIMEOUT),
         "MEM sparkline title did not render"
+    );
+
+    assert!(
+        wait_for_sparkline_bars(&harness),
+        "the MEM sparkline must render vertical block bars below its header"
     );
 
     let grid = harness.capture();

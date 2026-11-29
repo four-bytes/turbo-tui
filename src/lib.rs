@@ -103,7 +103,8 @@ pub mod prelude {
     };
     pub use crate::cursor::{CursorShape, CursorStyle};
     pub use crate::data::{
-        ChartKind, ChartSpec, DataUpdate, GaugeSpec, GaugeStyle, Point, Series, Severity, Threshold,
+        ChartKind, ChartSpec, DataUpdate, GaugeSpec, GaugeStyle, Point, Series, Severity,
+        SparkStyle, Threshold,
     };
     pub use crate::desktop::Desktop;
     pub use crate::dialog::Dialog;

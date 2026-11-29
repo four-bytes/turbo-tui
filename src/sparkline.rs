@@ -2,9 +2,12 @@
 //!
 //! No axes and no legend: one cell per x position with a partial block for the
 //! value, coloured by threshold severity. When the widget is taller than one
-//! row per series, every series gets a multi-row band drawn as a braille
-//! polyline, so extra height adds vertical resolution instead of blank rows.
-//! The same
+//! row per series, every series gets a bottom-aligned multi-row band. By
+//! default the band is drawn as stacked vertical bars: full blocks `█` from the
+//! bottom plus one partial top cell from the eighth blocks `▁▂▃▄▅▆▇`, which
+//! gives eight levels per row (four rows = 32 levels). [`SparkStyle::Line`]
+//! switches the band to the braille polyline (2 × 4 dots per cell). One-row
+//! sparklines draw eighth blocks in either style. The same
 //! [`ChartSpec`](crate::data::ChartSpec) that drives a full chart drives a
 //! sparkline, so a widget can switch kind without changing the producer.
 //!
@@ -24,15 +27,27 @@
 
 use crate::canvas::Canvas;
 use crate::core::Rect;
-use crate::data::{ChartSpec, Point, Series};
+use crate::data::{ChartSpec, Point, Series, SparkStyle};
 use crate::view::{Event, GrowMode, View, ViewId};
 use std::any::Any;
 
 crate::chart::define_chart_widget!(
     Sparkline,
     crate::data::ChartKind::Sparkline,
-    "Compact block sparkline: one block row per series, braille band when taller."
+    "Compact block sparkline: one block row per series, stacked bars (or braille line) when taller."
 );
+
+impl Sparkline {
+    /// Selects the multi-row drawing style (Builder Lite).
+    ///
+    /// [`SparkStyle::Bars`] (default) stacks eighth-block bars; [`SparkStyle::Line`]
+    /// keeps the braille polyline band. One-row sparklines always draw blocks.
+    #[must_use]
+    pub fn with_style(mut self, style: SparkStyle) -> Self {
+        self.core.spec_mut().spark_style = style;
+        self
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -59,6 +74,7 @@ mod tests {
         let spark = Sparkline::new(Rect::new(0, 0, 20, 1));
         assert_eq!(spark.spec().kind, crate::data::ChartKind::Sparkline);
         assert!(!spark.spec().show_axes);
+        assert_eq!(spark.spec().spark_style, SparkStyle::Bars);
     }
 
     #[test]
@@ -111,8 +127,9 @@ mod tests {
     }
 
     #[test]
-    fn test_sparkline_tall_widget_fills_braille_band() {
+    fn test_sparkline_line_style_fills_braille_band() {
         let spark = Sparkline::new(Rect::new(0, 0, 12, 3))
+            .with_style(SparkStyle::Line)
             .with_y_range(0.0, 10.0)
             .with_series(vec![Series::new("load").with_points(vec![
                 Point::new(0.0, 1.0),
@@ -126,6 +143,24 @@ mod tests {
             is_braille(&rows[1]) && is_braille(&rows[2]),
             "a 3-row sparkline must use both plot rows as a braille band: {rows:?}"
         );
+    }
+
+    #[test]
+    fn test_sparkline_bars_snapshot_block_levels() {
+        let spark = Sparkline::new(Rect::new(0, 0, 8, 4))
+            .with_x_range(0.0, 7.0)
+            .with_y_range(0.0, 10.0)
+            .with_series(vec![Series::new("").with_points(vec![
+                Point::new(0.0, 0.0),    // level 0 clamps to one eighth: ▁
+                Point::new(1.0, 1.25),   // level 4: half-step ▄
+                Point::new(2.0, 2.5),    // level 8: one full block
+                Point::new(3.0, 6.25),   // level 20: 2 full blocks + ▄
+                Point::new(4.0, 10.0),   // level 32: four full blocks
+                Point::new(5.0, 3.75),   // level 12: 1 full block + ▄
+                Point::new(7.0, 0.3125), // level 1: ▁
+            ])]);
+        let rows = render(&spark, Rect::new(0, 0, 8, 4));
+        assert_eq!(rows, vec!["    █   ", "   ▄█   ", "   ██▄  ", "▁▄████ ▁"]);
     }
 
     #[test]

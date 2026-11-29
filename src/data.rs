@@ -130,8 +130,22 @@ pub enum ChartKind {
     Line,
     /// Block bars per sample.
     Bars,
-    /// A single-row block sparkline without axes.
+    /// A block sparkline without axes: one block row per series, a multi-row band when taller.
     Sparkline,
+}
+
+/// How a multi-row sparkline uses its extra height.
+///
+/// A sparkline only one row per series always draws eighth blocks, whichever
+/// style is selected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SparkStyle {
+    /// Stacked vertical bars: full blocks from the bottom plus one partial top
+    /// cell from the eighth blocks, eight levels per row.
+    #[default]
+    Bars,
+    /// Braille polyline band (2 × 4 dots per cell).
+    Line,
 }
 
 /// Everything a chart needs to render, independent of the renderer.
@@ -157,6 +171,8 @@ pub struct ChartSpec {
     pub show_legend: bool,
     /// Threshold lines and their severities.
     pub thresholds: Vec<Threshold>,
+    /// How a multi-row sparkline fills its band; ignored by other kinds.
+    pub spark_style: SparkStyle,
 }
 
 impl ChartSpec {
@@ -239,6 +255,13 @@ impl ChartSpec {
     #[must_use]
     pub fn with_thresholds(mut self, thresholds: Vec<Threshold>) -> Self {
         self.thresholds = thresholds;
+        self
+    }
+
+    /// Selects the multi-row sparkline style (Builder Lite).
+    #[must_use]
+    pub fn with_spark_style(mut self, style: SparkStyle) -> Self {
+        self.spark_style = style;
         self
     }
 
@@ -595,6 +618,17 @@ mod tests {
         assert_eq!(ChartSpec::bars().kind, ChartKind::Bars);
         assert_eq!(ChartSpec::sparkline().kind, ChartKind::Sparkline);
         assert!(!ChartSpec::sparkline().show_axes);
+    }
+
+    #[test]
+    fn test_chart_spec_sparkline_defaults_to_bar_style() {
+        assert_eq!(ChartSpec::sparkline().spark_style, SparkStyle::Bars);
+        assert_eq!(
+            ChartSpec::sparkline()
+                .with_spark_style(SparkStyle::Line)
+                .spark_style,
+            SparkStyle::Line
+        );
     }
 
     #[test]

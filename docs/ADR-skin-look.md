@@ -336,3 +336,36 @@ the skin crate before slices 1 and 3 land.
 - four-sixel-lab: #35 (skin model), #37 (crate split), #51 (tracker-blue layout variant).
 - Local files: `src/canvas.rs`, `src/cell_skin.rs`, `src/theme.rs`, `src/theme_json.rs`,
   `src/core/geometry.rs`, `themes/*.json`, `VISION.md`.
+
+## Implementation note — turbo-tui vocabulary alignment (#51, 2026-11-29)
+
+Status: turbo-tui adopted the vocabulary locally. **No dependency on `foursix-look` was
+added**: that crate lives in the private `four-sixel-lab` workspace and is unpublished, while
+turbo-tui is public. The local types mirror the look crate so the re-export in decision B stays
+a mechanical move.
+
+### Type mapping (1:1 with `four-sixel-lab/crates/foursix-look`)
+
+| turbo-tui (`src/canvas.rs`) | `foursix-look` | Note |
+|---|---|---|
+| `GadgetState { Normal, Hover, Pressed }` | same | `Inactive`/`Dragging` removed |
+| `FrameSpec { title, kind, active, dragging, gadgets, scrollbars }` | same | `scrollbars: FrameScrollbars` added |
+| `FrameScrollbars { vertical, horizontal }` | same | |
+| `FrameLayout { outer, title_bar, title_text, client, gadgets, resize_grip, scrollbars }` | same | `gadget`/`scrollbar`/`hit` helpers mirror the look |
+| `FrameHit` | same | |
+| `Bevel`, `Direction`, `Gadget`, `Orientation`, `FrameKind`, `FrameGadgets` | same | `Hash` derives added where `FrameHit` needs them |
+| `ScrollHover { None, Start, End, Track, Thumb }` | `{ None, Track, Thumb, Arrow }` | **deliberate divergence**: turbo-tui has been per-part since #83. Mapping for the shared crate: `Arrow` at the start edge → `Start`, at the end edge → `End` |
+
+`cell_skin::frame_layout(rect, &FrameSpec) -> FrameLayout` is the local cell implementation of the
+`turbo-vision`/`dos-flat` `Look::frame_layout`. It owns the cell geometry — gadgets on the title
+row, resize grip in the bottom-right corner, scrollbars on the frame border — and is the single
+source for `draw_frame`, every `Frame` gadget/title/grip hit-test and scrollbar draw/hover/click.
+Gadget state is interaction-only; `gadget_style` folds `FrameSpec.active`/`dragging` into the
+inactive and drag-time pens, which keeps the cell output byte-identical.
+
+### Re-export plan
+
+Once `foursix-look` is published, the definitions above plus `FrameLayout`/`FrameHit`/
+`FrameScrollbars` move behind `pub use foursix_look::{...}` in `turbo_tui::canvas`; `cell_skin`
+keeps the `CellLook`/`Look` implementation. `turbo_tui::canvas::*` paths stay valid and no
+duplicate types cross the workspace boundary.

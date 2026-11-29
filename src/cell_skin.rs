@@ -6,10 +6,11 @@
 //! they can later move into a shared crate without an API break.
 
 use crate::canvas::{
-    Canvas, Direction, FrameKind, FrameSpec, Gadget, GadgetState, Orientation, ScrollHover,
-    ScrollSpec,
+    Canvas, Direction, FrameKind, FrameLayout, FrameSpec, Gadget, GadgetState, Orientation,
+    ScrollHover, ScrollSpec,
 };
 use crate::core::{Color, Rect, Style};
+#[cfg(test)]
 use crate::frame::FrameHover;
 use crate::theme::{self, ButtonSide, ScrollbarInactive, Theme};
 
@@ -155,7 +156,10 @@ impl ButtonTray {
 
     /// Hit-test: which button (if any) is at the given column?
     ///
-    /// Only checks column — caller must verify row == title bar row.
+    /// Only checks column — caller must verify row == title bar row. Kept for
+    /// the button-tray unit tests; frame hit-testing goes through
+    /// [`frame_layout`] and [`crate::canvas::FrameLayout`] instead.
+    #[cfg(test)]
     pub(crate) fn hit_test(&self, col: u16) -> FrameHover {
         if let Some((start, len)) = self.close {
             if col >= start && col < start + len {
@@ -242,27 +246,44 @@ fn frame_styles(t: &Theme, kind: FrameKind, active: bool, dragging: bool) -> (St
     }
 }
 
-/// Maps a gadget state to the matching theme style.
+/// Maps a gadget interaction state plus the owning frame's state to a style.
 ///
-/// Cell mode has no pressed relief, so [`GadgetState::Pressed`] uses the hover
-/// style and [`GadgetState::Dragging`] uses the window-dragging style.
+/// Focus and drag live on the [`FrameSpec`], so a gadget is only ever
+/// `Normal`/`Hover`/`Pressed`. The inactive-window and drag-time pens that used
+/// to be extra [`GadgetState`] variants are folded in here: dragging wins, then
+/// hover, then focus decides between the normal and inactive pens.
 fn gadget_style(
     state: GadgetState,
+    active: bool,
+    dragging: bool,
     inactive: Style,
     normal: Style,
     hover: Style,
     t: &Theme,
 ) -> Style {
+    if dragging {
+        return dragging_style(t);
+    }
     match state {
-        GadgetState::Dragging => dragging_style(t),
         GadgetState::Hover | GadgetState::Pressed => hover,
-        GadgetState::Normal => normal,
-        GadgetState::Inactive => inactive,
+        GadgetState::Normal => {
+            if active {
+                normal
+            } else {
+                inactive
+            }
+        }
     }
 }
 
 /// Resolves the glyphs and style for one gadget.
-fn gadget_cell(t: &Theme, gadget: Gadget, state: GadgetState) -> ([char; 8], usize, Style) {
+fn gadget_cell(
+    t: &Theme,
+    gadget: Gadget,
+    state: GadgetState,
+    active: bool,
+    dragging: bool,
+) -> ([char; 8], usize, Style) {
     let mut chars = ['\0'; 8];
     let mut len = 0usize;
     let mut push = |ch: char| {
@@ -279,6 +300,8 @@ fn gadget_cell(t: &Theme, gadget: Gadget, state: GadgetState) -> ([char; 8], usi
             }
             gadget_style(
                 state,
+                active,
+                dragging,
                 t.window_close_button_inactive,
                 t.window_close_button,
                 t.window_close_button_hover,
@@ -291,6 +314,8 @@ fn gadget_cell(t: &Theme, gadget: Gadget, state: GadgetState) -> ([char; 8], usi
             }
             gadget_style(
                 state,
+                active,
+                dragging,
                 t.window_maximize_button_inactive,
                 t.window_maximize_button,
                 t.window_maximize_button_hover,
@@ -303,6 +328,8 @@ fn gadget_cell(t: &Theme, gadget: Gadget, state: GadgetState) -> ([char; 8], usi
             }
             gadget_style(
                 state,
+                active,
+                dragging,
                 t.window_minimize_button_inactive,
                 t.window_minimize_button,
                 t.window_minimize_button_hover,
@@ -313,6 +340,8 @@ fn gadget_cell(t: &Theme, gadget: Gadget, state: GadgetState) -> ([char; 8], usi
             push(t.resize_grip_char);
             gadget_style(
                 state,
+                active,
+                dragging,
                 t.window_resize_handle_inactive,
                 t.window_resize_handle,
                 t.window_resize_handle_hover,
@@ -328,6 +357,8 @@ fn gadget_cell(t: &Theme, gadget: Gadget, state: GadgetState) -> ([char; 8], usi
             });
             gadget_style(
                 state,
+                active,
+                dragging,
                 t.scrollbar_arrows_inactive,
                 t.scrollbar_arrows,
                 t.scrollbar_arrows_hover,
@@ -354,7 +385,124 @@ struct FramePaint {
     br: char,
     h: char,
     v: char,
-    tray: ButtonTray,
+}
+
+/// Look-owned frame geometry for the cell `turbo-vision`/`dos-flat` look.
+///
+/// This is the single source of truth for frame drawing and hit-testing: the
+/// [`Canvas::draw_frame`] default places every glyph from the returned
+/// [`FrameLayout`], and `Frame`'s hit-testing queries the same rectangles. The
+/// cell look keeps the historical geometry: gadgets on the title row, the
+/// resize grip in the bottom-right corner and scrollbars on the border.
+#[must_use]
+pub(crate) fn frame_layout(rect: Rect, spec: &FrameSpec<'_>) -> FrameLayout {
+    if rect.width == 0 || rect.height == 0 {
+        return FrameLayout::empty(rect);
+    }
+
+    let tray = theme::with_current(|t| {
+        ButtonTray::build(
+            rect,
+            spec.gadgets.close.is_some(),
+            spec.gadgets.minimize.is_some(),
+            spec.gadgets.maximize.is_some(),
+            t,
+        )
+    });
+
+    let title_bar = Rect::new(rect.x, rect.y, rect.width, 1);
+
+    let mut gadgets = Vec::new();
+    if let Some((start, len)) = spec.gadgets.close.and(tray.close) {
+        gadgets.push((Gadget::Close, Rect::new(start, rect.y, len, 1)));
+    }
+    if let Some((start, len)) = spec.gadgets.minimize.and(tray.minimize) {
+        gadgets.push((Gadget::Depth, Rect::new(start, rect.y, len, 1)));
+    }
+    if let Some((start, len)) = spec.gadgets.maximize.and(tray.maximize) {
+        gadgets.push((Gadget::Zoom, Rect::new(start, rect.y, len, 1)));
+    }
+
+    let title_text = Rect::new(
+        tray.title_start,
+        rect.y,
+        tray.title_end.saturating_sub(tray.title_start),
+        1,
+    );
+
+    // One-cell border on every side; a frame too small for it has no client.
+    let client = if rect.width >= 3 && rect.height >= 3 {
+        Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2)
+    } else {
+        Rect::default()
+    };
+
+    // Only a regular window offers a resize grip, and only with a bottom row.
+    let resize_grip =
+        if spec.kind == FrameKind::Window && rect.height >= 2 && spec.gadgets.resize_grip.is_some()
+        {
+            Some(Rect::new(
+                rect.x + rect.width.saturating_sub(1),
+                rect.y + rect.height - 1,
+                1,
+                1,
+            ))
+        } else {
+            None
+        };
+
+    // Cell scrollbars sit on the border, not inside the client.
+    let scrollbars = [
+        if spec.scrollbars.vertical && rect.height >= 2 {
+            Some(Rect::new(
+                rect.x + rect.width.saturating_sub(1),
+                rect.y + 1,
+                1,
+                rect.height - 2,
+            ))
+        } else {
+            None
+        },
+        if spec.scrollbars.horizontal && rect.height >= 2 && rect.width >= 2 {
+            Some(Rect::new(
+                rect.x + 1,
+                rect.y + rect.height - 1,
+                rect.width - 2,
+                1,
+            ))
+        } else {
+            None
+        },
+    ];
+
+    FrameLayout {
+        outer: rect,
+        title_bar,
+        title_text,
+        client,
+        gadgets,
+        resize_grip,
+        scrollbars,
+    }
+}
+
+/// Paints one gadget, folding the owning frame's focus/drag state into the pen.
+fn paint_gadget<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    rect: Rect,
+    gadget: Gadget,
+    state: GadgetState,
+    active: bool,
+    dragging: bool,
+    clip: Rect,
+) {
+    let (chars, len, style) =
+        theme::with_current(|t| gadget_cell(t, gadget, state, active, dragging));
+
+    for (i, &ch) in chars.iter().take(len).enumerate() {
+        let col = rect.x + u16::try_from(i).unwrap_or(0);
+        canvas.put_char(col, rect.y, ch, style, clip);
+    }
 }
 
 /// Cell fallback for [`Canvas::draw_frame`].
@@ -373,16 +521,11 @@ pub(crate) fn draw_frame<C: Canvas + ?Sized>(
         return;
     }
 
-    // Resolve styles, border glyphs and the button tray in one theme access.
+    let layout = frame_layout(rect, spec);
+
+    // Resolve styles and border glyphs in one theme access.
     let paint = theme::with_current(|t| {
         let (frame_style, title_style) = frame_styles(t, spec.kind, spec.active, spec.dragging);
-        let tray = ButtonTray::build(
-            rect,
-            spec.gadgets.close.is_some(),
-            spec.gadgets.minimize.is_some(),
-            spec.gadgets.maximize.is_some(),
-            t,
-        );
         FramePaint {
             frame_style,
             title_style,
@@ -393,7 +536,6 @@ pub(crate) fn draw_frame<C: Canvas + ?Sized>(
             br: t.border_br,
             h: t.border_h,
             v: t.border_v,
-            tray,
         }
     });
 
@@ -419,37 +561,50 @@ pub(crate) fn draw_frame<C: Canvas + ?Sized>(
         canvas.put_char(col, rect.y, paint.h, paint.frame_style, clip);
     }
 
-    // Title-bar gadgets, positioned by the tray.
-    if let (Some(state), Some((start, len))) = (spec.gadgets.close, paint.tray.close) {
-        canvas.draw_gadget(Rect::new(start, rect.y, len, 1), Gadget::Close, state, clip);
-    }
-    if let (Some(state), Some((start, len))) = (spec.gadgets.minimize, paint.tray.minimize) {
-        canvas.draw_gadget(Rect::new(start, rect.y, len, 1), Gadget::Depth, state, clip);
-    }
-    if let (Some(state), Some((start, len))) = (spec.gadgets.maximize, paint.tray.maximize) {
-        canvas.draw_gadget(Rect::new(start, rect.y, len, 1), Gadget::Zoom, state, clip);
+    // Title-bar gadgets, positioned by the look-owned layout.
+    for &(gadget, gadget_rect) in &layout.gadgets {
+        let state = match gadget {
+            Gadget::Close => spec.gadgets.close,
+            Gadget::Depth => spec.gadgets.minimize,
+            Gadget::Zoom => spec.gadgets.maximize,
+            Gadget::Size => spec.gadgets.resize_grip,
+            Gadget::Arrow(_) => None,
+        };
+        if let Some(state) = state {
+            paint_gadget(
+                canvas,
+                gadget_rect,
+                gadget,
+                state,
+                spec.active,
+                spec.dragging,
+                clip,
+            );
+        }
     }
 
-    // Title, centered within the full frame width and clipped to the tray.
+    // Title, centered within the full frame width and clipped to the layout.
     if !spec.title.is_empty() {
         let title_full = format!(" {} ", spec.title);
         let title_chars: Vec<char> = title_full.chars().collect();
         #[allow(clippy::cast_possible_truncation)]
         let title_len = title_chars.len() as u16;
-        let available = paint.tray.title_end.saturating_sub(paint.tray.title_start);
+        let title_start = layout.title_text.x;
+        let title_end = layout.title_text.right();
+        let available = layout.title_text.width;
 
         if available >= 2 {
             let ideal_start = rect.x + (rect.width.saturating_sub(title_len)) / 2;
-            let clamped_start = ideal_start.max(paint.tray.title_start);
+            let clamped_start = ideal_start.max(title_start);
 
             let vis_start = clamped_start;
-            let vis_end = (clamped_start + title_len).min(paint.tray.title_end);
+            let vis_end = (clamped_start + title_len).min(title_end);
 
             if vis_end > vis_start {
                 #[allow(clippy::cast_possible_truncation)]
                 let vis_count = (vis_end - vis_start) as usize;
 
-                let truncated_right = (clamped_start + title_len) > paint.tray.title_end;
+                let truncated_right = (clamped_start + title_len) > title_end;
 
                 for (i, &ch) in title_chars.iter().take(vis_count).enumerate() {
                     #[allow(clippy::cast_possible_truncation)]
@@ -487,11 +642,14 @@ pub(crate) fn draw_frame<C: Canvas + ?Sized>(
         }
 
         // Bottom-right corner, replaced by the resize grip when present.
-        if let Some(state) = spec.gadgets.resize_grip {
-            canvas.draw_gadget(
-                Rect::new(rect.x + rect.width - 1, bottom, 1, 1),
+        if let (Some(grip), Some(state)) = (layout.resize_grip, spec.gadgets.resize_grip) {
+            paint_gadget(
+                canvas,
+                grip,
                 Gadget::Size,
                 state,
+                spec.active,
+                spec.dragging,
                 clip,
             );
         } else {
@@ -514,12 +672,7 @@ pub(crate) fn draw_gadget<C: Canvas + ?Sized>(
     state: GadgetState,
     clip: Rect,
 ) {
-    let (chars, len, style) = theme::with_current(|t| gadget_cell(t, gadget, state));
-
-    for (i, &ch) in chars.iter().take(len).enumerate() {
-        let col = rect.x + u16::try_from(i).unwrap_or(0);
-        canvas.put_char(col, rect.y, ch, style, clip);
-    }
+    paint_gadget(canvas, rect, gadget, state, true, false, clip);
 }
 
 /// Cell fallback for [`Canvas::draw_scrollbar`].

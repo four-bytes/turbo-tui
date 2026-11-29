@@ -12,11 +12,11 @@
 //! Frame does NOT manage children — it only draws the border decoration.
 //! Use [`crate::window::Window`] for a complete window with Frame + interior Container.
 
-use crate::canvas::{Canvas, FrameGadgets, FrameKind, FrameSpec, GadgetState};
-use crate::cell_skin::ButtonTray;
-use crate::core::Rect;
+use crate::canvas::{
+    Canvas, FrameGadgets, FrameKind, FrameLayout, FrameScrollbars, FrameSpec, Gadget, GadgetState,
+};
+use crate::core::{Position, Rect};
 use crate::scrollbar::ScrollBar;
-use crate::theme;
 use crate::view::{Event, GrowMode, View, ViewBase, ViewId, SF_DRAGGING, SF_FOCUSED, SF_RESIZING};
 use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
 use std::any::Any;
@@ -443,60 +443,110 @@ impl Frame {
 
     /// Calculate the interior area (inside the borders, minus scrollbars).
     ///
-    /// Returns the `Rect` that child content can use, accounting for:
-    /// - 1-cell borders on all sides
-    /// - Right border offset if vertical scrollbar present
-    /// - Bottom border offset if horizontal scrollbar present
-    ///
-    /// Returns an empty `Rect` if the frame is too small for an interior.
+    /// This is the look-owned `client` rectangle from
+    /// [`crate::cell_skin::frame_layout`], so it agrees with drawing: one-cell
+    /// borders on every side, with scrollbars overlaid on the border. Returns an
+    /// empty `Rect` if the frame is too small for an interior.
     #[must_use]
     pub fn interior_area(&self) -> Rect {
-        let b = self.base.bounds();
-        if b.width < 3 || b.height < 3 {
-            return Rect::default();
-        }
-
-        // Inset is always 1: scrollbars sit on the border, so interior is
-        // bounded by the border on all sides (border may have scrollbar overlaid)
-        let right_inset: u16 = 1;
-        let bottom_inset: u16 = 1;
-
-        let w = b.width.saturating_sub(1 + right_inset);
-        let h = b.height.saturating_sub(1 + bottom_inset);
-
-        if w == 0 || h == 0 {
-            return Rect::default();
-        }
-
-        Rect::new(b.x + 1, b.y + 1, w, h)
+        self.layout().client
     }
 
-    /// Build the button tray for the current frame using the current theme.
-    fn build_button_tray(&self) -> ButtonTray {
+    /// Build the neutral frame description from the current view state.
+    ///
+    /// Drawing and hit-testing both feed this into the look-owned
+    /// [`crate::cell_skin::frame_layout`], so gadget presence cannot drift
+    /// between them. Gadget state is interaction-only; focus and drag are frame
+    /// state.
+    fn frame_spec(&self) -> FrameSpec<'_> {
         let b = self.base.bounds();
-        // When minimized (height<=1), suppress min/max buttons — only close + title
-        let minimizable = self.minimizable && b.height > 1;
-        let maximizable = self.maximizable && b.height > 1;
-        theme::with_current(|t| ButtonTray::build(b, self.closeable, minimizable, maximizable, t))
+        let state = self.base.state();
+        let dragging = (state & SF_DRAGGING) != 0 || (state & SF_RESIZING) != 0;
+        let active = (state & SF_FOCUSED) != 0;
+        let kind = match self.frame_type {
+            FrameType::Window => FrameKind::Window,
+            FrameType::Dialog => FrameKind::Dialog,
+            FrameType::Single => FrameKind::Single,
+        };
+
+        // When minimized (height=1), only the close button is shown.
+        let show_minimizable = self.minimizable && b.height > 1;
+        let show_maximizable = self.maximizable && b.height > 1;
+        let gadget = |hovered: bool| {
+            if hovered {
+                GadgetState::Hover
+            } else {
+                GadgetState::Normal
+            }
+        };
+
+        FrameSpec {
+            title: &self.title,
+            kind,
+            active,
+            dragging,
+            gadgets: FrameGadgets {
+                close: self
+                    .closeable
+                    .then(|| gadget(self.hovered == FrameHover::CloseButton)),
+                minimize: show_minimizable
+                    .then(|| gadget(self.hovered == FrameHover::MinimizeButton)),
+                maximize: show_maximizable
+                    .then(|| gadget(self.hovered == FrameHover::MaximizeButton)),
+                resize_grip: (self.resizable && kind == FrameKind::Window && b.height > 1)
+                    .then(|| gadget(self.hovered == FrameHover::ResizeHandle)),
+            },
+            scrollbars: FrameScrollbars::new(
+                self.v_scrollbar.is_some(),
+                self.h_scrollbar.is_some(),
+            ),
+        }
+    }
+
+    /// Look-owned frame geometry used by both drawing and hit-testing.
+    fn layout(&self) -> FrameLayout {
+        crate::cell_skin::frame_layout(self.base.bounds(), &self.frame_spec())
+    }
+
+    /// Hover target at `position`, resolved from the same layout used to draw.
+    fn hover_at(&self, position: Position) -> FrameHover {
+        let layout = self.layout();
+        if layout
+            .gadget(Gadget::Close)
+            .is_some_and(|rect| rect.contains(position))
+        {
+            return FrameHover::CloseButton;
+        }
+        if layout
+            .gadget(Gadget::Depth)
+            .is_some_and(|rect| rect.contains(position))
+        {
+            return FrameHover::MinimizeButton;
+        }
+        if layout
+            .gadget(Gadget::Zoom)
+            .is_some_and(|rect| rect.contains(position))
+        {
+            return FrameHover::MaximizeButton;
+        }
+        if layout
+            .resize_grip
+            .is_some_and(|rect| rect.contains(position))
+        {
+            return FrameHover::ResizeHandle;
+        }
+        FrameHover::None
     }
 
     /// Check if the given position is on the close button `[■]`.
     ///
-    /// Returns `true` if closeable and point is at the close button area.
-    /// The close button position depends on theme configuration:
-    /// - Left-aligned (Borland): positions (`x+margin_left`, y) through end
-    /// - Right-aligned (Windows): positions from right edge inward
+    /// Reads the look-owned gadget rectangle, so the click area is exactly the
+    /// drawn one.
     #[must_use]
     pub fn is_close_button(&self, col: u16, row: u16) -> bool {
-        if !self.closeable {
-            return false;
-        }
-        let b = self.base.bounds();
-        if row != b.y || col < b.x || col >= b.x + b.width {
-            return false;
-        }
-        let tray = self.build_button_tray();
-        matches!(tray.hit_test(col), FrameHover::CloseButton)
+        self.layout()
+            .gadget(Gadget::Close)
+            .is_some_and(|rect| rect.contains(Position::new(col, row)))
     }
 
     /// Check if the frame has a close button.
@@ -509,99 +559,57 @@ impl Frame {
 
     /// Check if the given position is on the minimize button.
     ///
-    /// Returns `true` if minimizable and point is at the minimize button area.
-    /// Position depends on theme and other button placements.
-    /// Returns `false` when `height <= 1` (minimized windows have no min/max buttons).
+    /// Reads the look-owned gadget rectangle; it is absent when the frame is
+    /// minimizable only at height 1 or the theme has no minimize glyph.
     #[must_use]
     pub fn is_minimize_button(&self, col: u16, row: u16) -> bool {
-        if !self.minimizable {
-            return false;
-        }
-        let b = self.base.bounds();
-        // Minimized windows (height=1) don't show minimize/maximize buttons
-        if b.height <= 1 {
-            return false;
-        }
-        if row != b.y || col < b.x || col >= b.x + b.width {
-            return false;
-        }
-        let tray = self.build_button_tray();
-        matches!(tray.hit_test(col), FrameHover::MinimizeButton)
+        self.layout()
+            .gadget(Gadget::Depth)
+            .is_some_and(|rect| rect.contains(Position::new(col, row)))
     }
 
     /// Check if the given position is on the maximize button.
     ///
-    /// Returns `true` if maximizable and point is at the maximize button area.
-    /// Position depends on theme and other button placements.
-    /// Returns `false` when `height <= 1` (minimized windows have no min/max buttons).
+    /// Reads the look-owned gadget rectangle; it is absent when the frame is
+    /// maximizable only at height 1 or the theme has no maximize glyph.
     #[must_use]
     pub fn is_maximize_button(&self, col: u16, row: u16) -> bool {
-        if !self.maximizable {
-            return false;
-        }
-        let b = self.base.bounds();
-        // Minimized windows (height=1) don't show minimize/maximize buttons
-        if b.height <= 1 {
-            return false;
-        }
-        if row != b.y || col < b.x || col >= b.x + b.width {
-            return false;
-        }
-        let tray = self.build_button_tray();
-        matches!(tray.hit_test(col), FrameHover::MaximizeButton)
+        self.layout()
+            .gadget(Gadget::Zoom)
+            .is_some_and(|rect| rect.contains(Position::new(col, row)))
     }
 
-    /// Check if the given position is on the resize handle `⋱`.
+    /// Check if the given position is on the resize handle `◢`.
     ///
-    /// Returns `true` if resizable and point is at bottom-right corner.
-    /// The resize handle is at position (x + width - 1, y + height - 1).
-    /// Returns `false` when `height <= 1` (no resize handle on minimized windows).
+    /// Reads the look-owned grip rectangle; only a regular window with a bottom
+    /// row has one.
     #[must_use]
     pub fn is_resize_handle(&self, col: u16, row: u16) -> bool {
-        if !self.resizable {
-            return false;
-        }
-
-        let b = self.base.bounds();
-        // No resize handle on minimized windows (height=1)
-        if b.height <= 1 {
-            return false;
-        }
-
-        col == b.x + b.width - 1 && row == b.y + b.height - 1
+        self.layout()
+            .resize_grip
+            .is_some_and(|rect| rect.contains(Position::new(col, row)))
     }
 
     /// Check if the given position is on the title bar.
     ///
-    /// The title bar is the top border row, excluding any button areas.
+    /// The title bar is the top row of the look-owned layout, excluding the
+    /// gadget rectangles drawn over it.
     #[must_use]
     pub fn is_title_bar(&self, col: u16, row: u16) -> bool {
-        let b = self.base.bounds();
-        if row != b.y {
-            return false;
-        }
-        if col < b.x || col >= b.x + b.width {
-            return false;
-        }
-        let tray = self.build_button_tray();
-        // Title bar = top row, not on any button
-        matches!(tray.hit_test(col), FrameHover::None)
+        let layout = self.layout();
+        let position = Position::new(col, row);
+        layout.title_bar.contains(position)
+            && layout
+                .gadgets
+                .iter()
+                .all(|(_, rect)| !rect.contains(position))
     }
 
     /// Update the hover state based on mouse position.
     ///
     /// Returns the new hover state.
     pub fn update_hover(&mut self, col: u16, row: u16) -> FrameHover {
-        let b = self.base.bounds();
-        let new_hover = if row == b.y && col >= b.x && col < b.x + b.width {
-            // On title bar row — use button tray for hit-testing
-            let tray = self.build_button_tray();
-            tray.hit_test(col)
-        } else if self.is_resize_handle(col, row) {
-            FrameHover::ResizeHandle
-        } else {
-            FrameHover::None
-        };
+        let new_hover = self.hover_at(Position::new(col, row));
 
         if new_hover != self.hovered {
             self.hovered = new_hover;
@@ -622,93 +630,17 @@ impl Frame {
     ///
     /// This should be called by Window when `MouseEventKind::Moved` is received
     /// within the window bounds. The scrollbars will update their hover state
-    /// (Start, End, Track, Thumb or None) based on the mouse position.
+    /// (Start, End, Track, Thumb or None) based on the mouse position. The
+    /// scrollbar rectangles come from the look-owned frame layout.
     pub fn update_scrollbar_hover(&mut self, col: u16, row: u16) {
-        let b = self.base.bounds();
+        let layout = self.layout();
+        let position = Position::new(col, row);
 
-        // Vertical scrollbar: right border column, rows between top and bottom border
         if let Some(ref mut sb) = self.v_scrollbar {
-            let sb_x = b.x + b.width.saturating_sub(1);
-            let sb_y = b.y + 1;
-            let sb_height = b.height.saturating_sub(2);
-            let sb_bounds = Rect::new(sb_x, sb_y, 1, sb_height);
-
-            if col >= sb_bounds.x
-                && col < sb_bounds.x + sb_bounds.width
-                && row >= sb_bounds.y
-                && row < sb_bounds.y + sb_bounds.height
-            {
-                // Mouse is on vertical scrollbar - forward event
-                let mouse = MouseEvent {
-                    kind: MouseEventKind::Moved,
-                    column: col,
-                    row,
-                    modifiers: KeyModifiers::NONE,
-                };
-                let mut ev = Event::mouse(mouse);
-                // Temporarily set bounds so the scrollbar's hit-test works
-                let saved_bounds = sb.bounds();
-                sb.set_bounds(sb_bounds);
-                sb.handle_event(&mut ev);
-                sb.set_bounds(saved_bounds);
-            } else {
-                // Mouse not on vertical scrollbar - clear its hover
-                // Send a mouse moved event outside bounds to clear hover
-                let mouse = MouseEvent {
-                    kind: MouseEventKind::Moved,
-                    column: 0,
-                    row: 0,
-                    modifiers: KeyModifiers::NONE,
-                };
-                let mut ev = Event::mouse(mouse);
-                let saved_bounds = sb.bounds();
-                sb.set_bounds(sb_bounds);
-                sb.handle_event(&mut ev);
-                sb.set_bounds(saved_bounds);
-            }
+            Self::forward_scrollbar_move(sb, layout.scrollbars[0], position);
         }
-
-        // Horizontal scrollbar: bottom row, cols between left and right border
         if let Some(ref mut sb) = self.h_scrollbar {
-            let h_sb_bounds = Rect::new(
-                b.x + 1,
-                b.y + b.height.saturating_sub(1),
-                b.width.saturating_sub(2),
-                1,
-            );
-
-            if col >= h_sb_bounds.x
-                && col < h_sb_bounds.x + h_sb_bounds.width
-                && row >= h_sb_bounds.y
-                && row < h_sb_bounds.y + h_sb_bounds.height
-            {
-                // Mouse is on horizontal scrollbar - forward event
-                let mouse = MouseEvent {
-                    kind: MouseEventKind::Moved,
-                    column: col,
-                    row,
-                    modifiers: KeyModifiers::NONE,
-                };
-                let mut ev = Event::mouse(mouse);
-                let saved_bounds = sb.bounds();
-                sb.set_bounds(h_sb_bounds);
-                sb.handle_event(&mut ev);
-                sb.set_bounds(saved_bounds);
-            } else {
-                // Mouse not on horizontal scrollbar - clear its hover
-                // But only if there's no vertical scrollbar that might have handled it
-                let mouse = MouseEvent {
-                    kind: MouseEventKind::Moved,
-                    column: 0,
-                    row: 0,
-                    modifiers: KeyModifiers::NONE,
-                };
-                let mut ev = Event::mouse(mouse);
-                let saved_bounds = sb.bounds();
-                sb.set_bounds(h_sb_bounds);
-                sb.handle_event(&mut ev);
-                sb.set_bounds(saved_bounds);
-            }
+            Self::forward_scrollbar_move(sb, layout.scrollbars[1], position);
         }
     }
 
@@ -716,48 +648,14 @@ impl Frame {
     ///
     /// Call this when the mouse leaves the window bounds entirely.
     pub fn clear_scrollbar_hover(&mut self) {
-        let b = self.base.bounds();
+        let layout = self.layout();
+        let outside = Position::new(0, 0);
 
-        // Clear vertical scrollbar hover
         if let Some(ref mut sb) = self.v_scrollbar {
-            let sb_x = b.x + b.width.saturating_sub(1);
-            let sb_y = b.y + 1;
-            let sb_height = b.height.saturating_sub(2);
-            let sb_bounds = Rect::new(sb_x, sb_y, 1, sb_height);
-
-            let mouse = MouseEvent {
-                kind: MouseEventKind::Moved,
-                column: 0,
-                row: 0,
-                modifiers: KeyModifiers::NONE,
-            };
-            let mut ev = Event::mouse(mouse);
-            let saved_bounds = sb.bounds();
-            sb.set_bounds(sb_bounds);
-            sb.handle_event(&mut ev);
-            sb.set_bounds(saved_bounds);
+            Self::forward_scrollbar_move(sb, layout.scrollbars[0], outside);
         }
-
-        // Clear horizontal scrollbar hover
         if let Some(ref mut sb) = self.h_scrollbar {
-            let h_sb_bounds = Rect::new(
-                b.x + 1,
-                b.y + b.height.saturating_sub(1),
-                b.width.saturating_sub(2),
-                1,
-            );
-
-            let mouse = MouseEvent {
-                kind: MouseEventKind::Moved,
-                column: 0,
-                row: 0,
-                modifiers: KeyModifiers::NONE,
-            };
-            let mut ev = Event::mouse(mouse);
-            let saved_bounds = sb.bounds();
-            sb.set_bounds(h_sb_bounds);
-            sb.handle_event(&mut ev);
-            sb.set_bounds(saved_bounds);
+            Self::forward_scrollbar_move(sb, layout.scrollbars[1], outside);
         }
     }
 
@@ -765,51 +663,52 @@ impl Frame {
     ///
     /// Returns `true` if the click was on a scrollbar and was handled.
     pub fn handle_scrollbar_click(&mut self, col: u16, row: u16, event: &mut Event) -> bool {
-        let b = self.base.bounds();
+        let layout = self.layout();
+        let position = Position::new(col, row);
 
-        // Check vertical scrollbar
-        if let Some(ref mut sb) = self.v_scrollbar {
-            let sb_x = b.x + b.width.saturating_sub(1);
-            let sb_y = b.y + 1;
-            let sb_height = b.height.saturating_sub(2);
-            let sb_bounds = Rect::new(sb_x, sb_y, 1, sb_height);
-
-            if col >= sb_bounds.x
-                && col < sb_bounds.x + sb_bounds.width
-                && row >= sb_bounds.y
-                && row < sb_bounds.y + sb_bounds.height
-            {
-                let saved_bounds = sb.bounds();
-                sb.set_bounds(sb_bounds);
-                sb.handle_event(event);
-                sb.set_bounds(saved_bounds);
+        if let (Some(sb), Some(bounds)) = (self.v_scrollbar.as_mut(), layout.scrollbars[0]) {
+            if bounds.contains(position) {
+                Self::dispatch_scrollbar(sb, bounds, event);
                 return true;
             }
         }
-
-        // Check horizontal scrollbar
-        if let Some(ref mut sb) = self.h_scrollbar {
-            let h_sb_bounds = Rect::new(
-                b.x + 1,
-                b.y + b.height.saturating_sub(1),
-                b.width.saturating_sub(2),
-                1,
-            );
-
-            if col >= h_sb_bounds.x
-                && col < h_sb_bounds.x + h_sb_bounds.width
-                && row >= h_sb_bounds.y
-                && row < h_sb_bounds.y + h_sb_bounds.height
-            {
-                let saved_bounds = sb.bounds();
-                sb.set_bounds(h_sb_bounds);
-                sb.handle_event(event);
-                sb.set_bounds(saved_bounds);
+        if let (Some(sb), Some(bounds)) = (self.h_scrollbar.as_mut(), layout.scrollbars[1]) {
+            if bounds.contains(position) {
+                Self::dispatch_scrollbar(sb, bounds, event);
                 return true;
             }
         }
-
         false
+    }
+
+    /// Sends a `Moved` event to a scrollbar with `bounds`, clearing hover when
+    /// `position` is outside them.
+    fn forward_scrollbar_move(sb: &mut ScrollBar, bounds: Option<Rect>, position: Position) {
+        let bounds = bounds.unwrap_or_default();
+        let (column, row) = if bounds.contains(position) {
+            (position.x, position.y)
+        } else {
+            (0, 0)
+        };
+        let mouse = MouseEvent {
+            kind: MouseEventKind::Moved,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let mut event = Event::mouse(mouse);
+        let saved_bounds = sb.bounds();
+        sb.set_bounds(bounds);
+        sb.handle_event(&mut event);
+        sb.set_bounds(saved_bounds);
+    }
+
+    /// Dispatches `event` to a scrollbar with the look-owned `bounds`.
+    fn dispatch_scrollbar(sb: &mut ScrollBar, bounds: Rect, event: &mut Event) {
+        let saved_bounds = sb.bounds();
+        sb.set_bounds(bounds);
+        sb.handle_event(event);
+        sb.set_bounds(saved_bounds);
     }
 
     /// Get the current hover state.
@@ -844,54 +743,10 @@ impl View for Frame {
             return;
         }
 
-        let state = self.base.state();
-        let dragging = (state & SF_DRAGGING) != 0 || (state & SF_RESIZING) != 0;
-        let active = (state & SF_FOCUSED) != 0;
-        let gadget_state = |hovered: bool| {
-            if dragging {
-                GadgetState::Dragging
-            } else if hovered {
-                GadgetState::Hover
-            } else if active {
-                GadgetState::Normal
-            } else {
-                GadgetState::Inactive
-            }
-        };
-
-        let kind = match self.frame_type {
-            FrameType::Window => FrameKind::Window,
-            FrameType::Dialog => FrameKind::Dialog,
-            FrameType::Single => FrameKind::Single,
-        };
-
-        // When minimized (height=1), only show the close button — no min/max.
-        let show_minimizable = self.minimizable && b.height > 1;
-        let show_maximizable = self.maximizable && b.height > 1;
-        let gadgets = FrameGadgets {
-            close: self
-                .closeable
-                .then(|| gadget_state(self.hovered == FrameHover::CloseButton)),
-            minimize: show_minimizable
-                .then(|| gadget_state(self.hovered == FrameHover::MinimizeButton)),
-            maximize: show_maximizable
-                .then(|| gadget_state(self.hovered == FrameHover::MaximizeButton)),
-            resize_grip: (self.resizable && kind == FrameKind::Window && b.height > 1)
-                .then(|| gadget_state(self.hovered == FrameHover::ResizeHandle)),
-        };
-
-        let spec = FrameSpec {
-            title: &self.title,
-            kind,
-            active,
-            dragging,
-            gadgets,
-        };
-
+        let spec = self.frame_spec();
+        let layout = crate::cell_skin::frame_layout(b, &spec);
         canvas.draw_frame(b, &spec, clip);
-        if b.height >= 2 {
-            self.draw_scrollbars(canvas, clip);
-        }
+        self.draw_scrollbars(canvas, clip, &layout);
     }
 
     fn handle_event(&mut self, _event: &mut Event) {
@@ -933,31 +788,19 @@ impl View for Frame {
 
 impl Frame {
     /// Draw the vertical and horizontal scrollbars if present.
-    fn draw_scrollbars(&self, canvas: &mut dyn Canvas, clip: Rect) {
-        let b = self.base.bounds();
-
-        // Vertical scrollbar
-        if let Some(ref sb) = self.v_scrollbar {
-            let sb_x = b.x + b.width.saturating_sub(1);
-            let sb_y = b.y + 1;
-            let sb_height = b.height.saturating_sub(2);
-            let sb_bounds = Rect::new(sb_x, sb_y, 1, sb_height);
-
+    ///
+    /// The rectangles come from the same look-owned [`FrameLayout`] that drives
+    /// hit-testing, so a scrollbar is drawn exactly where it is clickable.
+    fn draw_scrollbars(&self, canvas: &mut dyn Canvas, clip: Rect, layout: &FrameLayout) {
+        if let (Some(sb), Some(bounds)) = (self.v_scrollbar.as_ref(), layout.scrollbars[0]) {
             let mut sb_owned = sb.clone();
-            sb_owned.set_bounds(sb_bounds);
+            sb_owned.set_bounds(bounds);
             sb_owned.draw(canvas, clip);
         }
 
-        // Horizontal scrollbar
-        if let Some(ref sb) = self.h_scrollbar {
-            let h_sb_bounds = Rect::new(
-                b.x + 1,
-                b.y + b.height.saturating_sub(1),
-                b.width.saturating_sub(2),
-                1,
-            );
+        if let (Some(sb), Some(bounds)) = (self.h_scrollbar.as_ref(), layout.scrollbars[1]) {
             let mut sb_owned = sb.clone();
-            sb_owned.set_bounds(h_sb_bounds);
+            sb_owned.set_bounds(bounds);
             sb_owned.draw(canvas, clip);
         }
     }
@@ -970,8 +813,9 @@ impl Frame {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cell_skin::ButtonTray;
     use crate::core::{Buffer, Position};
-    use crate::theme::Theme;
+    use crate::theme::{self, Theme};
 
     fn setup_default_theme() {
         theme::set(Theme::turbo_vision());

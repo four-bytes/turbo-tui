@@ -161,7 +161,7 @@ impl Container {
                 }
             }
 
-            EventKind::Broadcast(_) | EventKind::Resize(_, _) => {
+            EventKind::Broadcast(_) | EventKind::Resize(_, _) | EventKind::Data(_) => {
                 for i in 0..self.children.len() {
                     if event.is_cleared() {
                         break;

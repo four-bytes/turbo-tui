@@ -527,6 +527,56 @@ fn interior_cells(rect: Rect80) -> impl Iterator<Item = (u16, u16)> {
     (rect.y..=bottom).flat_map(move |y| (rect.x..=right).map(move |x| (x, y)))
 }
 
+/// Converts a core theme colour into the harness colour model.
+fn theme_color(color: turbo_tui::core::Color) -> Color {
+    match color {
+        turbo_tui::core::Color::Reset => Color::Default,
+        turbo_tui::core::Color::Black => Color::Ansi(0),
+        turbo_tui::core::Color::Red => Color::Ansi(1),
+        turbo_tui::core::Color::Green => Color::Ansi(2),
+        turbo_tui::core::Color::Yellow => Color::Ansi(3),
+        turbo_tui::core::Color::Blue => Color::Ansi(4),
+        turbo_tui::core::Color::Magenta => Color::Ansi(5),
+        turbo_tui::core::Color::Cyan => Color::Ansi(6),
+        turbo_tui::core::Color::Gray => Color::Ansi(7),
+        turbo_tui::core::Color::DarkGray => Color::Ansi(8),
+        turbo_tui::core::Color::LightRed => Color::Ansi(9),
+        turbo_tui::core::Color::LightGreen => Color::Ansi(10),
+        turbo_tui::core::Color::LightYellow => Color::Ansi(11),
+        turbo_tui::core::Color::LightBlue => Color::Ansi(12),
+        turbo_tui::core::Color::LightMagenta => Color::Ansi(13),
+        turbo_tui::core::Color::LightCyan => Color::Ansi(14),
+        turbo_tui::core::Color::White => Color::Ansi(15),
+        turbo_tui::core::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        turbo_tui::core::Color::Indexed(index) => Color::Ansi(index),
+    }
+}
+
+/// The demo's initial theme (JSON "Dark"), converted to the harness colours.
+fn dark_theme() -> turbo_tui::theme::Theme {
+    turbo_tui::theme_json::ThemeData::load_from_file(std::path::Path::new("themes/dark.json"))
+        .expect("themes/dark.json must load")
+        .to_theme()
+}
+
+fn dark_editor_bg() -> Color {
+    theme_color(
+        dark_theme()
+            .memo_focused
+            .bg
+            .expect("Dark focused memo background"),
+    )
+}
+
+fn dark_selection_bg() -> Color {
+    theme_color(
+        dark_theme()
+            .memo_selection
+            .bg
+            .expect("Dark selection background"),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // 4 — cursor visibility per theme (#71)
 // ---------------------------------------------------------------------------
@@ -1041,11 +1091,11 @@ fn assert_editor_fills_interior(harness: &Harness, label: &str) -> (Rect80, Colo
         holes.len(),
         &holes[..holes.len().min(8)]
     );
+    let expected = dark_editor_bg();
     assert_eq!(
-        majority,
-        Color::Ansi(4),
+        majority, expected,
         "{label}: interior {inner:?} majority background {majority:?} is not the \
-         Dark theme focused-memo Blue (ANSI 4)"
+         Dark theme focused-memo background {expected:?}"
     );
 
     (inner, majority)
@@ -1165,16 +1215,17 @@ fn scenario_10_editor_drag_select_copy_paste() {
 
     // The selection band must be visible over the syntax-highlighted text.
     let selected = harness.capture();
+    let selection_bg = dark_selection_bg();
     let selected_cells = (word_x..word_end)
         .filter(|x| {
             selected
                 .cell(*x, word_y)
-                .is_some_and(|cell| cell.bg == Color::Ansi(6))
+                .is_some_and(|cell| cell.bg == selection_bg)
         })
         .count();
     assert!(
         selected_cells >= 10,
-        "scenario 10: selection background missing; only {selected_cells} of 16 cells are highlighted"
+        "scenario 10: selection background {selection_bg:?} missing; only {selected_cells} of 16 cells are highlighted"
     );
 
     // Copy the selection.
@@ -1545,4 +1596,304 @@ fn scenario_9_cursor_shape_editor_and_insert() {
     );
 
     println!("scenario 9: editor cursor shape toggles bar/block on Insert");
+}
+
+// ---------------------------------------------------------------------------
+// 12 — System monitor data widgets update live (#44)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_12_system_monitor_updates_live() {
+    let Some(harness) = Harness::start_with_monitor() else {
+        return;
+    };
+
+    assert!(
+        harness.wait_for_text("System monitor", REACTION_TIMEOUT),
+        "System monitor window did not render"
+    );
+    assert!(
+        harness.wait_for_text("CPU", REACTION_TIMEOUT),
+        "CPU gauge label did not render"
+    );
+    assert!(
+        harness.wait_for_text("%", REACTION_TIMEOUT),
+        "gauge/chart percentage output did not render"
+    );
+
+    let before_grid = harness.capture();
+    let before = before_grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found");
+    let before_rows: Vec<String> = (before.y..before.bottom())
+        .map(|y| before_grid.row_text(y))
+        .collect();
+
+    let changed = wait_until(Duration::from_secs(8), || {
+        let grid = harness.capture();
+        (before.y..before.bottom())
+            .map(|y| grid.row_text(y))
+            .ne(before_rows.iter().cloned())
+    });
+    assert!(
+        changed,
+        "System monitor content did not change within 8s of /proc sampling"
+    );
+
+    println!("scenario 12: System monitor updated live from /proc");
+}
+
+// ---------------------------------------------------------------------------
+// 13 — resizing the System monitor widens the CPU chart (#44)
+// ---------------------------------------------------------------------------
+
+/// Returns `(widest_count, last_x)` for the interior row of `outer` that holds
+/// the most horizontal rule cells (`─` axis or `·` threshold line).
+fn widest_rule_span(grid: &Grid, outer: Rect80) -> (usize, usize) {
+    widest_rule_span_in_rows(grid, outer, outer.y + 1, outer.bottom())
+}
+
+/// Returns `(widest_count, last_x)` for the interior row of `outer`, restricted
+/// to the half-open row range `y_start..y_end`, that holds the most horizontal
+/// rule cells (`─` axis or `·` threshold line).
+fn widest_rule_span_in_rows(
+    grid: &Grid,
+    outer: Rect80,
+    y_start: u16,
+    y_end: u16,
+) -> (usize, usize) {
+    let mut best = (0_usize, 0_usize);
+    let start = y_start.max(outer.y + 1);
+    let end = y_end.min(outer.bottom());
+    for y in start..end {
+        let mut count = 0_usize;
+        let mut last_x = 0_usize;
+        for x in (outer.x + 1)..outer.right() {
+            if grid
+                .cell(x, y)
+                .is_some_and(|cell| matches!(cell.symbol.as_str(), "─" | "·"))
+            {
+                count += 1;
+                last_x = usize::from(x);
+            }
+        }
+        if count > best.0 {
+            best = (count, last_x);
+        }
+    }
+    best
+}
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_13_system_monitor_resize_widens_chart() {
+    let Some(harness) = Harness::start_with_monitor() else {
+        return;
+    };
+
+    assert!(
+        harness.wait_for_text("System monitor", REACTION_TIMEOUT),
+        "System monitor window did not render"
+    );
+    assert!(
+        harness.wait_for_text("CPU history (60 s)", REACTION_TIMEOUT),
+        "CPU chart title did not render"
+    );
+    assert!(
+        harness.wait_for_text("MEM history (60 s)", REACTION_TIMEOUT),
+        "MEM sparkline title did not render"
+    );
+
+    let grid = harness.capture();
+    let before = grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found");
+    let (before_count, before_last_x) = widest_rule_span(&grid, before);
+    assert!(
+        before_count >= 20,
+        "chart is not drawn with horizontal axes/threshold rules before the resize: \
+         ({before_count}, {before_last_x})"
+    );
+
+    // Grow 12 columns to the right via the bottom-right resize grip, exactly
+    // like scenario 8.
+    harness.drag(
+        (before.right(), before.bottom()),
+        (before.right() + 12, before.bottom()),
+        4,
+    );
+    std::thread::sleep(Duration::from_millis(250));
+
+    let grid = harness.capture();
+    let after = grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found after resize");
+    assert!(
+        after.width >= before.width + 10,
+        "window did not widen: before {before:?}, after {after:?}"
+    );
+
+    let (after_count, after_last_x) = widest_rule_span(&grid, after);
+    assert!(
+        after_count >= before_count + 8 && after_last_x >= before_last_x + 8,
+        "resizing must widen the chart: before ({before_count}, {before_last_x}), \
+         after ({after_count}, {after_last_x})"
+    );
+
+    // Vertical phase: a fixed-height view anchored to the bottom must grow on
+    // both Y axes. With only LO_Y the sparkline would collapse to height 0 and
+    // vanish from the capture. The window starts at its 16-row minimum size and
+    // the drag is clamped by the desktop bottom, so four extra rows are all the
+    // available room.
+    let before_spark = grid
+        .find_text("MEM history (60 s)")
+        .expect("sparkline header before resize");
+
+    harness.drag(
+        (after.right(), after.bottom()),
+        (after.right(), after.bottom() + 6),
+        4,
+    );
+    std::thread::sleep(Duration::from_millis(250));
+
+    let grid = harness.capture();
+    let taller = grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found after vertical resize");
+    assert!(
+        taller.height >= after.height + 4,
+        "window did not grow taller: before {after:?}, after {taller:?}"
+    );
+
+    let after_spark = grid
+        .find_text("MEM history (60 s)")
+        .expect("sparkline header vanished after a vertical resize");
+    assert!(
+        after_spark.1 > before_spark.1,
+        "sparkline header did not move down with the bottom edge: \
+         before {before_spark:?}, after {after_spark:?}"
+    );
+
+    let (above_count, above_last_x) =
+        widest_rule_span_in_rows(&grid, taller, taller.y + 1, after_spark.1);
+    assert!(
+        above_count >= 20,
+        "chart was overdrawn by the sparkline after a vertical resize: widest rule row \
+         above the sparkline has only {above_count} cells ({above_last_x})"
+    );
+
+    assert!(
+        after_spark.1 + 4 <= taller.bottom(),
+        "the four sparkline rows are not pinned to the bottom: header row {}, window bottom {}",
+        after_spark.1,
+        taller.bottom()
+    );
+
+    println!(
+        "scenario 13: chart rules widened from ({before_count}, {before_last_x}) to \
+         ({after_count}, {after_last_x}); window {before:?} -> {after:?}; \
+         height {} -> {}; sparkline row {} -> {}",
+        after.height, taller.height, before_spark.1, after_spark.1
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 14 — Modern theme: chart and editor use the theme interior background (#44)
+// ---------------------------------------------------------------------------
+
+/// Background colour of the Modern theme's window interior, as tmux reports it.
+fn modern_interior_bg() -> Color {
+    let path = std::path::Path::new("themes/modern.json");
+    let data = turbo_tui::theme_json::ThemeData::load_from_file(path)
+        .expect("themes/modern.json must load");
+    match data
+        .to_theme()
+        .window_interior
+        .bg
+        .expect("Modern interior background")
+    {
+        turbo_tui::core::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+        other => panic!("Modern interior background should be RGB, got {other:?}"),
+    }
+}
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_14_modern_theme_fills_chart_and_editor_backgrounds() {
+    let Some(harness) = Harness::start_with_monitor() else {
+        return;
+    };
+
+    assert!(
+        harness.wait_for_text("System monitor", REACTION_TIMEOUT),
+        "System monitor window did not render"
+    );
+    assert!(
+        harness.wait_for_text("CPU history (60 s)", REACTION_TIMEOUT),
+        "CPU chart title did not render"
+    );
+    assert!(
+        select_theme(&harness, "Modern"),
+        "Modern theme could not be selected from the Window menu"
+    );
+    std::thread::sleep(Duration::from_millis(300));
+
+    let expected = modern_interior_bg();
+    assert_ne!(
+        expected,
+        Color::Ansi(4),
+        "Modern must not use the Turbo Vision blue"
+    );
+
+    // Chart + gauges + sparkline: every interior cell of the monitor must carry
+    // the theme window interior background (all chart pens derive it).
+    let grid = harness.capture();
+    let outer = grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found");
+    let interior = outer.inner(grid.width, grid.height);
+    let holes: Vec<(u16, u16, Color)> = interior_cells(interior)
+        .filter(|(x, y)| grid.bg_at(*x, *y) != expected)
+        .map(|(x, y)| (x, y, grid.bg_at(x, y)))
+        .collect();
+    assert!(
+        holes.is_empty(),
+        "{} monitor interior cells do not use the Modern window background {expected:?}, e.g. {:?}",
+        holes.len(),
+        &holes[..holes.len().min(8)]
+    );
+
+    // Raise the editor by clicking its visible left strip (the monitor window is
+    // in front and only covers x >= 16), then check the same background.
+    harness.mouse_down(2, 6);
+    harness.mouse_up(2, 6);
+    std::thread::sleep(Duration::from_millis(300));
+
+    let grid = harness.capture();
+    let outer = grid
+        .window_rect("Editor — demo.rs")
+        .expect("editor frame not found after raising it");
+    let mut interior = outer.inner(grid.width, grid.height);
+    // The vertical scrollbar sits on the right border; its track styling can
+    // bleed one cell into the interior (see check_editor_background).
+    let has_vertical_scrollbar = (outer.y..=outer.bottom()).any(|y| {
+        grid.cell(outer.right(), y)
+            .is_some_and(|cell| matches!(cell.symbol.as_str(), "▲" | "▼" | "█" | "░"))
+    });
+    if has_vertical_scrollbar && interior.width > 1 {
+        interior.width -= 1;
+    }
+    let holes: Vec<(u16, u16, Color)> = interior_cells(interior)
+        .filter(|(x, y)| grid.bg_at(*x, *y) != expected)
+        .map(|(x, y)| (x, y, grid.bg_at(x, y)))
+        .collect();
+    assert!(
+        holes.is_empty(),
+        "{} editor interior cells do not use the Modern window background {expected:?}, e.g. {:?}",
+        holes.len(),
+        &holes[..holes.len().min(8)]
+    );
+
+    println!("scenario 14: Modern chart and editor backgrounds = {expected:?}");
 }

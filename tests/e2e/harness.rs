@@ -538,9 +538,25 @@ impl Harness {
     /// Starts an isolated tmux session with the demo, or returns `None` when the
     /// opt-in flag is absent.
     ///
+    /// The live "System monitor" window is disabled so the layout the older
+    /// scenarios assert stays byte-stable. Use [`start_with_monitor`] for the
+    /// monitor scenario.
+    ///
     /// Panics (never silently skips) when `TURBO_TUI_E2E=1` but tmux is missing
     /// or the demo cannot be built, because a requested run must not be a no-op.
+    ///
+    /// [`start_with_monitor`]: Harness::start_with_monitor
     pub fn start() -> Option<Self> {
+        Self::start_with_env(&[("TURBO_TUI_DEMO_MONITOR", "0")])
+    }
+
+    /// Starts a session with the demo's live "System monitor" window enabled.
+    pub fn start_with_monitor() -> Option<Self> {
+        Self::start_with_env(&[("TURBO_TUI_DEMO_MONITOR", "1")])
+    }
+
+    /// Starts the demo with extra environment variables added to the tmux session.
+    pub fn start_with_env(extra: &[(&str, &str)]) -> Option<Self> {
         if std::env::var("TURBO_TUI_E2E").as_deref() != Ok("1") {
             eprintln!("SKIP tmux e2e: set TURBO_TUI_E2E=1 to run");
             return None;
@@ -605,6 +621,9 @@ impl Harness {
             ("TURBO_TUI_OPEN_LOG", open_log.to_str().unwrap_or("")),
             ("TURBO_TUI_HYPERLINKS", "off"),
         ] {
+            command.arg("-e").arg(format!("{key}={value}"));
+        }
+        for (key, value) in extra {
             command.arg("-e").arg(format!("{key}={value}"));
         }
         command.arg(&demo);

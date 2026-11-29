@@ -755,6 +755,11 @@ impl SelectionStyleValue {
 
 /// `Memo` styles (multi-line text editor).
 ///
+/// A JSON theme may omit any of these pens: `normal`/`focused` then default to
+/// the window interior pen and `selection` to a background derived from the
+/// theme's selected-item accent, so an omitted section never falls back to the
+/// Turbo Vision blue palette.
+///
 /// # JSON Example
 ///
 /// ```json
@@ -764,35 +769,18 @@ impl SelectionStyleValue {
 ///   "selection": { "bg": "Cyan" }
 /// }
 /// ```
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MemoSection {
-    /// Normal (unfocused) text style.
-    pub normal: StyleValue,
-    /// Focused text style.
-    pub focused: StyleValue,
-    /// Selected text style, patched over the text pen (background only keeps
-    /// syntax foreground colours and modifiers).
-    #[serde(default = "default_memo_selection")]
-    pub selection: SelectionStyleValue,
-}
-
-fn default_memo_selection() -> SelectionStyleValue {
-    SelectionStyleValue::from_style(Style::default().bg(Color::Cyan))
-}
-
-impl Default for MemoSection {
-    fn default() -> Self {
-        Self {
-            normal: StyleValue::from_style(Style::default().fg(Color::Yellow).bg(Color::Blue)),
-            focused: StyleValue::from_style(
-                Style::default()
-                    .fg(Color::White)
-                    .bg(Color::Blue)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            selection: default_memo_selection(),
-        }
-    }
+    /// Normal (unfocused) text style. Defaults to the window interior pen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal: Option<StyleValue>,
+    /// Focused text style. Defaults to the window interior pen plus bold.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused: Option<StyleValue>,
+    /// Selected text style, patched over the text pen. Defaults to the theme
+    /// selection/accent background.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<SelectionStyleValue>,
 }
 
 /// `ListBox` styles (scrollable selectable list).
@@ -824,6 +812,42 @@ impl Default for ListBoxSection {
 
 fn default_scrollbar_track_inactive() -> StyleValue {
     StyleValue::from_style(Style::default().fg(Color::DarkGray).bg(Color::Blue))
+}
+
+// ============================================================================
+// Charts and gauges (#44)
+// ============================================================================
+
+/// Chart and gauge styles.
+///
+/// The whole section is optional in a theme file, and so is every pen: omitted
+/// pens derive from the theme instead of the Turbo Vision palette — the window
+/// interior background/foreground, `window.frame_inactive` (dim lines),
+/// `window.frame_dragging`/`window.close_button` (warning/critical) and the
+/// theme link/menu accents (series palette).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChartSection {
+    /// Axis line and ticks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub axis: Option<StyleValue>,
+    /// Grid lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid: Option<StyleValue>,
+    /// Axis labels, title and legend text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<StyleValue>,
+    /// Series pen palette, indexed by `Series::palette`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<Vec<StyleValue>>,
+    /// Warning threshold and value pen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<StyleValue>,
+    /// Critical threshold and value pen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub critical: Option<StyleValue>,
+    /// Gauge track (unfilled part).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gauge_track: Option<StyleValue>,
 }
 
 fn default_scrollbar_thumb_inactive() -> StyleValue {
@@ -988,6 +1012,9 @@ pub struct ThemeData {
     /// Text cursor configuration.
     #[serde(default)]
     pub cursor: CursorSection,
+    /// Chart and gauge styles.
+    #[serde(default)]
+    pub chart: ChartSection,
 }
 
 // ============================================================================
@@ -1003,6 +1030,109 @@ impl ThemeData {
         let (menu_tl, menu_tr, menu_bl, menu_br, menu_h, menu_v) = self.borders.menu.chars.chars();
         let menu_sep_l = self.borders.menu.sep_l.chars().next().unwrap_or('├');
         let menu_sep_r = self.borders.menu.sep_r.chars().next().unwrap_or('┤');
+
+        let interior = self.window.interior.to_style();
+        let interior_fg = interior.fg;
+        let interior_bg = interior.bg;
+        let dim = self.window.frame_inactive.to_style().fg.or(interior_fg);
+        let accent = self
+            .menu_box
+            .selected
+            .to_style()
+            .bg
+            .or_else(|| self.menu_bar.selected.to_style().bg)
+            .or_else(|| self.button.focused.to_style().bg)
+            .or(interior_fg);
+
+        let memo_normal = self
+            .memo
+            .normal
+            .as_ref()
+            .map_or(interior, StyleValue::to_style);
+        let mut derived_focused = memo_normal;
+        derived_focused = derived_focused.add_modifier(Modifier::BOLD);
+        let memo_focused = self
+            .memo
+            .focused
+            .as_ref()
+            .map_or(derived_focused, StyleValue::to_style);
+        let memo_selection = match self.memo.selection.as_ref() {
+            Some(selection) => selection.to_style(),
+            None => match accent {
+                Some(bg) => Style::default().bg(bg),
+                None => Style::default(),
+            },
+        };
+
+        let chart_axis = self
+            .chart
+            .axis
+            .as_ref()
+            .map_or_else(|| derived_pen(dim, interior_bg), StyleValue::to_style);
+        let chart_grid = self
+            .chart
+            .grid
+            .as_ref()
+            .map_or_else(|| derived_pen(dim, interior_bg), StyleValue::to_style);
+        let chart_label = self
+            .chart
+            .label
+            .as_ref()
+            .map_or(interior, StyleValue::to_style);
+        let chart_series = match self.chart.series.as_ref() {
+            Some(series) if !series.is_empty() => series.iter().map(StyleValue::to_style).collect(),
+            _ => {
+                let mut palette: Vec<Color> = Vec::new();
+                let candidates = [
+                    self.window.frame_active.to_style().fg,
+                    self.window.frame_dragging.to_style().fg,
+                    self.link_visited.to_style().fg,
+                    self.link.to_style().fg,
+                    self.menu_bar.hotkey_selected.to_style().fg,
+                    self.window.close_button.to_style().fg,
+                    self.button.default_btn.to_style().fg,
+                    interior_fg,
+                ];
+                for color in candidates.into_iter().flatten() {
+                    if !palette.contains(&color) {
+                        palette.push(color);
+                    }
+                }
+                if palette.is_empty() {
+                    palette.push(Color::Reset);
+                }
+                palette
+                    .into_iter()
+                    .take(4)
+                    .map(|color| derived_pen(Some(color), interior_bg))
+                    .collect()
+            }
+        };
+        let chart_warning = self.chart.warning.as_ref().map_or_else(
+            || {
+                derived_pen(
+                    self.window.frame_dragging.to_style().fg.or(interior_fg),
+                    interior_bg,
+                )
+                .add_modifier(Modifier::BOLD)
+            },
+            StyleValue::to_style,
+        );
+        let chart_critical = self.chart.critical.as_ref().map_or_else(
+            || {
+                derived_pen(
+                    self.window.close_button.to_style().fg.or(interior_fg),
+                    interior_bg,
+                )
+                .add_modifier(Modifier::BOLD)
+            },
+            StyleValue::to_style,
+        );
+        let chart_gauge_track = self
+            .chart
+            .gauge_track
+            .as_ref()
+            .map_or_else(|| derived_pen(dim, interior_bg), StyleValue::to_style);
 
         Theme {
             desktop_bg: self.desktop.bg.to_style(),
@@ -1133,9 +1263,17 @@ impl ThemeData {
             list_box_normal: self.list_box.normal.to_style(),
             list_box_selected: self.list_box.selected.to_style(),
 
-            memo_normal: self.memo.normal.to_style(),
-            memo_focused: self.memo.focused.to_style(),
-            memo_selection: self.memo.selection.to_style(),
+            memo_normal,
+            memo_focused,
+            memo_selection,
+
+            chart_axis,
+            chart_grid,
+            chart_label,
+            chart_series,
+            chart_warning,
+            chart_critical,
+            chart_gauge_track,
 
             scrollbar_track: self.scrollbar.track.to_style(),
             scrollbar_track_hover: self.scrollbar.track_hover.to_style(),
@@ -1282,9 +1420,9 @@ impl ThemeData {
                 selected: StyleValue::from_style(theme.list_box_selected),
             },
             memo: MemoSection {
-                normal: StyleValue::from_style(theme.memo_normal),
-                focused: StyleValue::from_style(theme.memo_focused),
-                selection: SelectionStyleValue::from_style(theme.memo_selection),
+                normal: Some(StyleValue::from_style(theme.memo_normal)),
+                focused: Some(StyleValue::from_style(theme.memo_focused)),
+                selection: Some(SelectionStyleValue::from_style(theme.memo_selection)),
             },
             scrollbar: ScrollbarSection {
                 track: StyleValue::from_style(theme.scrollbar_track),
@@ -1307,6 +1445,21 @@ impl ThemeData {
                 shape: theme.cursor_shape.into(),
                 blink: theme.cursor_blink,
                 width_px: theme.cursor_width_px,
+            },
+            chart: ChartSection {
+                axis: Some(StyleValue::from_style(theme.chart_axis)),
+                grid: Some(StyleValue::from_style(theme.chart_grid)),
+                label: Some(StyleValue::from_style(theme.chart_label)),
+                series: Some(
+                    theme
+                        .chart_series
+                        .iter()
+                        .map(|style| StyleValue::from_style(*style))
+                        .collect(),
+                ),
+                warning: Some(StyleValue::from_style(theme.chart_warning)),
+                critical: Some(StyleValue::from_style(theme.chart_critical)),
+                gauge_track: Some(StyleValue::from_style(theme.chart_gauge_track)),
             },
         }
     }
@@ -1346,6 +1499,18 @@ impl ThemeData {
         let json = self.to_json().map_err(ThemeLoadError::Json)?;
         std::fs::write(path, json).map_err(ThemeLoadError::Io)
     }
+}
+
+/// Builds a pen from optional colours; `None` leaves that channel untouched.
+fn derived_pen(fg: Option<Color>, bg: Option<Color>) -> Style {
+    let mut style = Style::default();
+    if let Some(fg) = fg {
+        style = style.fg(fg);
+    }
+    if let Some(bg) = bg {
+        style = style.bg(bg);
+    }
+    style
 }
 
 /// Error type for theme loading operations.
@@ -1998,8 +2163,20 @@ mod tests {
             ("input_line.focused", &data.input_line.focused),
             ("list_box.normal", &data.list_box.normal),
             ("list_box.selected", &data.list_box.selected),
-            ("memo.normal", &data.memo.normal),
-            ("memo.focused", &data.memo.focused),
+            (
+                "memo.normal",
+                data.memo
+                    .normal
+                    .as_ref()
+                    .expect("workbench declares memo.normal"),
+            ),
+            (
+                "memo.focused",
+                data.memo
+                    .focused
+                    .as_ref()
+                    .expect("workbench declares memo.focused"),
+            ),
         ];
 
         let mut failures = Vec::new();
@@ -2110,7 +2287,7 @@ mod tests {
     }
 
     #[test]
-    fn test_legacy_theme_without_memo_selection_uses_default() {
+    fn test_legacy_theme_without_memo_selection_derives_from_theme() {
         let path = std::path::Path::new("themes/turbo-vision.json");
         if !path.exists() {
             // Skip in CI environments where themes/ may not exist
@@ -2129,20 +2306,154 @@ mod tests {
 
         let legacy: ThemeData = serde_json::from_value(value).expect("Should deserialize");
         let theme = legacy.to_theme();
-        assert_eq!(
-            theme.memo_selection,
-            crate::theme::Theme::turbo_vision().memo_selection
-        );
+        let expected_bg = legacy
+            .menu_box
+            .selected
+            .to_style()
+            .bg
+            .or_else(|| legacy.menu_bar.selected.to_style().bg)
+            .or_else(|| legacy.button.focused.to_style().bg);
+        assert_eq!(theme.memo_selection.bg, expected_bg);
+        assert!(theme.memo_selection.bg.is_some());
+        assert_ne!(theme.memo_selection.bg, Some(Color::Cyan));
     }
 
     #[test]
     fn test_memo_selection_roundtrip_keeps_inherited_foreground() {
         let theme = Theme::turbo_vision();
         let data = ThemeData::from_theme(&theme, "t");
-        assert!(data.memo.selection.fg.is_none());
+        assert!(data
+            .memo
+            .selection
+            .as_ref()
+            .expect("from_theme always serializes the selection")
+            .fg
+            .is_none());
         let restored = data.to_theme();
         assert_eq!(restored.memo_selection.fg, None);
         assert_eq!(restored.memo_selection.bg, Some(Color::Cyan));
+    }
+
+    #[test]
+    fn test_all_shipped_themes_derive_chart_and_editor_backgrounds_from_interior() {
+        let themes_dir = std::path::Path::new("themes");
+        if !themes_dir.exists() {
+            return;
+        }
+        let mut checked = 0;
+        for entry in std::fs::read_dir(themes_dir)
+            .expect("Should read themes dir")
+            .flatten()
+        {
+            let path = entry.path();
+            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("json") {
+                continue;
+            }
+            checked += 1;
+            let file = path
+                .file_name()
+                .and_then(std::ffi::OsStr::to_str)
+                .unwrap_or("?")
+                .to_owned();
+            let data = ThemeData::load_from_file(&path)
+                .unwrap_or_else(|e| panic!("Failed to load {file}: {e}"));
+
+            // Simulate a theme file that predates the chart and editor pens.
+            let mut value = serde_json::to_value(&data).expect("Should serialize");
+            value
+                .as_object_mut()
+                .expect("ThemeData serializes to object")
+                .remove("chart");
+            if let Some(memo) = value
+                .get_mut("memo")
+                .and_then(serde_json::Value::as_object_mut)
+            {
+                memo.remove("normal");
+                memo.remove("focused");
+                memo.remove("selection");
+            }
+
+            let legacy: ThemeData = serde_json::from_value(value).expect("Should deserialize");
+            let theme = legacy.to_theme();
+            let interior = theme.window_interior.bg;
+            assert!(
+                interior.is_some(),
+                "{file}: window interior background must resolve"
+            );
+
+            let chart_pens = [
+                ("axis", theme.chart_axis),
+                ("grid", theme.chart_grid),
+                ("label", theme.chart_label),
+                ("warning", theme.chart_warning),
+                ("critical", theme.chart_critical),
+                ("gauge_track", theme.chart_gauge_track),
+            ];
+            for (name, style) in chart_pens {
+                assert_eq!(
+                    style.bg, interior,
+                    "{file}: chart {name} background must derive from the window interior"
+                );
+            }
+            assert!(
+                !theme.chart_series.is_empty(),
+                "{file}: series palette must not be empty"
+            );
+            for (index, style) in theme.chart_series.iter().enumerate() {
+                assert_eq!(
+                    style.bg, interior,
+                    "{file}: chart series[{index}] background must derive from the window interior"
+                );
+            }
+
+            assert_eq!(
+                theme.memo_normal.bg, interior,
+                "{file}: memo normal background"
+            );
+            assert_eq!(
+                theme.memo_focused.bg, interior,
+                "{file}: memo focused background"
+            );
+            let expected_selection = legacy
+                .menu_box
+                .selected
+                .to_style()
+                .bg
+                .or_else(|| legacy.menu_bar.selected.to_style().bg)
+                .or_else(|| legacy.button.focused.to_style().bg);
+            assert_eq!(
+                theme.memo_selection.bg, expected_selection,
+                "{file}: selection background must derive from the theme accent"
+            );
+            assert!(
+                theme.memo_selection.bg.is_some(),
+                "{file}: selection background must be set"
+            );
+        }
+        assert!(
+            checked >= 7,
+            "Expected at least 7 shipped themes, inspected {checked}"
+        );
+    }
+
+    #[test]
+    fn test_modern_theme_uses_its_own_chart_and_editor_backgrounds() {
+        let path = std::path::Path::new("themes/modern.json");
+        if !path.exists() {
+            return;
+        }
+        let theme = ThemeData::load_from_file(path)
+            .unwrap_or_else(|e| panic!("Failed to load modern.json: {e}"))
+            .to_theme();
+        assert_eq!(theme.window_interior.bg, Some(Color::Rgb(0x1e, 0x1e, 0x26)));
+        assert_eq!(theme.chart_label.bg, theme.window_interior.bg);
+        assert_eq!(theme.memo_normal.bg, theme.window_interior.bg);
+        assert_eq!(theme.memo_focused.bg, theme.window_interior.bg);
+        assert_ne!(
+            theme.chart_label.bg,
+            Some(Color::Blue),
+            "must not fall back to Turbo Vision blue"
+        );
     }
 
     #[test]

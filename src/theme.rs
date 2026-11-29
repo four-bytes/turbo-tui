@@ -283,6 +283,25 @@ pub struct Theme {
     /// background is replaced.
     pub memo_selection: Style,
 
+    // ── Charts and Gauges ──────────────────────────────────────────────
+    /// Chart axis line and ticks.
+    pub chart_axis: Style,
+    /// Chart grid lines.
+    pub chart_grid: Style,
+    /// Chart axis labels, title and legend text.
+    pub chart_label: Style,
+    /// Series pen palette, indexed by [`Series::palette`](crate::data::Series::palette).
+    ///
+    /// Empty is not allowed in practice: the cell renderer falls back to
+    /// [`Theme::static_text`] when no pen is available.
+    pub chart_series: Vec<Style>,
+    /// Threshold lines and values in the warning range.
+    pub chart_warning: Style,
+    /// Threshold lines and values in the critical range.
+    pub chart_critical: Style,
+    /// Gauge track (the unfilled part of a bar gauge).
+    pub chart_gauge_track: Style,
+
     // ── Text Cursor ────────────────────────────────────────────────────
     /// Terminal text cursor shape in cell mode (DECSCUSR). Default: `Block`.
     pub cursor_shape: CursorShape,
@@ -529,6 +548,28 @@ impl Theme {
             // Selection is a patch: background only, so syntax foreground
             // colours and bold survive underneath.
             memo_selection: Style::default().bg(Color::Cyan),
+
+            // ── Charts and gauges ──────────────────────────────────────
+            // Blue interior pens keep charts inside the window palette.
+            chart_axis: Style::default().fg(Color::DarkGray).bg(Color::Blue),
+            chart_grid: Style::default().fg(Color::DarkGray).bg(Color::Blue),
+            chart_label: Style::default().fg(Color::Yellow).bg(Color::Blue),
+            chart_series: vec![
+                Style::default().fg(Color::LightGreen).bg(Color::Blue),
+                Style::default().fg(Color::LightCyan).bg(Color::Blue),
+                Style::default().fg(Color::LightMagenta).bg(Color::Blue),
+                Style::default().fg(Color::LightYellow).bg(Color::Blue),
+            ],
+            chart_warning: Style::default()
+                .fg(Color::LightYellow)
+                .bg(Color::Blue)
+                .add_modifier(Modifier::BOLD),
+            chart_critical: Style::default()
+                .fg(Color::LightRed)
+                .bg(Color::Blue)
+                .add_modifier(Modifier::BOLD),
+            chart_gauge_track: Style::default().fg(Color::DarkGray).bg(Color::Blue),
+
             // ── Resize grip ─────────────────────────────────────────────
             cursor_shape: CursorShape::Block,
             cursor_blink: true,

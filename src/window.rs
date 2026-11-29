@@ -1127,8 +1127,11 @@ impl View for Window {
                 }
             }
 
-            // Key, command, and resize → delegate to interior
-            EventKind::Key(_) | EventKind::Command(_) | EventKind::Resize(_, _) => {
+            // Key, command, resize and live data updates → delegate to interior
+            EventKind::Key(_)
+            | EventKind::Command(_)
+            | EventKind::Resize(_, _)
+            | EventKind::Data(_) => {
                 if !self.is_minimized() {
                     self.interior.handle_event(event);
                 }

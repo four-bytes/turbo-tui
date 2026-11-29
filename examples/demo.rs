@@ -25,21 +25,27 @@ use crossterm::{
         disable_raw_mode, enable_raw_mode, size, EnterAlternateScreen, LeaveAlternateScreen,
     },
 };
+use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 use turbo_tui::canvas::CellCanvas;
 use turbo_tui::core::{Link, LinkTarget, Modifier, Rect};
+use turbo_tui::data::{DataUpdate, GaugeSpec, Point, Series, Severity, Threshold};
 use turbo_tui::terminal::Terminal;
+use turbo_tui::view::Event;
 use turbo_tui::{
     application::Application,
     button::Button,
     command::{CM_CASCADE, CM_CLOSE, CM_CLOSE_ALL, CM_NEXT_THEME, CM_OK, CM_QUIT, CM_TILE},
     editor::Editor,
+    gauge::Gauge,
     horizontal_bar::{BarEntry, HorizontalBar},
+    line_chart::LineChart,
     link_label::LinkLabel,
     listbox::ListBox,
     menu_bar::{menu_bar_from_menus, Menu, MenuItem},
     opener::open_url,
+    sparkline::Sparkline,
     static_text::StaticText,
     status_bar::{KB_ALT_X, KB_F10, KB_F2},
     syntax::RustHighlighter,
@@ -121,8 +127,21 @@ fn run_app(terminal: &mut Terminal<io::Stdout>) -> io::Result<()> {
     // is drawn; sleeping the remaining budget keeps the frame rate at ~60 fps
     // so a fast drag neither trails the cursor nor hammers the terminal.
     let frame_budget = Duration::from_millis(16);
+    let sample_interval = Duration::from_secs(1);
+    let mut last_sample = Instant::now();
+    let mut sampler = SystemSampler::new();
 
     loop {
+        // Sample /proc once per second and dispatch the data events. The data
+        // widgets mark only their own rectangles dirty, so this repaint does not
+        // redraw unrelated windows.
+        if last_sample.elapsed() >= sample_interval {
+            last_sample = Instant::now();
+            sampler.sample(&mut app);
+            terminal.set_cursor_style(app.cursor_style());
+            terminal.draw(|buf| app.draw(&mut CellCanvas::new(buf)))?;
+        }
+
         // Block for the first event (also the idle poll interval).
         if event::poll(frame_budget)? {
             let frame_start = Instant::now();
@@ -418,6 +437,195 @@ fn add_demo_windows(app: &mut Application) {
 
     // Window 9: control case — plain underlined text, no link and no OSC 8.
     add_control_window(app);
+
+    // Window 10: live system monitor. `TURBO_TUI_DEMO_MONITOR=0` keeps the
+    // e2e layout stable; the default is on.
+    if std::env::var("TURBO_TUI_DEMO_MONITOR").as_deref() != Ok("0") {
+        add_monitor_window(app);
+    }
+}
+
+/// Seconds of history kept per metric (the demo samples once per second).
+const HISTORY_LEN: usize = 60;
+
+/// Live CPU/memory sampler backed by `/proc` (no extra dependency).
+struct SystemSampler {
+    last_cpu: Option<(u64, u64)>,
+    /// Rolling CPU utilisation history in percent, newest at the back.
+    cpu: VecDeque<f64>,
+    /// Rolling memory usage history in percent, newest at the back.
+    mem: VecDeque<f64>,
+}
+
+impl SystemSampler {
+    fn new() -> Self {
+        Self {
+            last_cpu: read_cpu_times(),
+            cpu: VecDeque::with_capacity(HISTORY_LEN),
+            mem: VecDeque::with_capacity(HISTORY_LEN),
+        }
+    }
+
+    /// Reads `/proc/stat` + `/proc/meminfo` and dispatches data events.
+    fn sample(&mut self, app: &mut Application) {
+        if let Some(current) = read_cpu_times() {
+            if let Some((busy, total)) = self.last_cpu {
+                let d_busy = current.0.saturating_sub(busy);
+                let d_total = current.1.saturating_sub(total);
+                if d_total > 0 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let cpu = (d_busy as f64 / d_total as f64) * 100.0;
+                    push_history(&mut self.cpu, cpu);
+                    dispatch(app, DataUpdate::value("monitor-cpu", cpu));
+                    dispatch(
+                        app,
+                        DataUpdate::series("monitor-cpu-chart", "CPU", history_points(&self.cpu)),
+                    );
+                }
+            }
+            self.last_cpu = Some(current);
+        }
+        if let Some((mem, used_gb, total_gb)) = read_memory_usage() {
+            push_history(&mut self.mem, mem);
+            dispatch(
+                app,
+                DataUpdate::value_detail(
+                    "monitor-mem",
+                    mem,
+                    format!("{used_gb:.1}/{total_gb:.0} GB"),
+                ),
+            );
+            dispatch(
+                app,
+                DataUpdate::series("monitor-mem-spark", "MEM", history_points(&self.mem)),
+            );
+        }
+    }
+}
+
+/// Pushes `value` onto a rolling history, dropping the oldest sample at capacity.
+fn push_history(history: &mut VecDeque<f64>, value: f64) {
+    if history.len() == HISTORY_LEN {
+        history.pop_front();
+    }
+    history.push_back(value);
+}
+
+/// Maps a rolling history to chart points (`x` is the sample index in seconds).
+#[allow(clippy::cast_precision_loss)]
+fn history_points(history: &VecDeque<f64>) -> Vec<Point> {
+    history
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| Point::new(index as f64, value))
+        .collect()
+}
+
+fn dispatch(app: &mut Application, update: DataUpdate) {
+    app.dispatch(&mut Event::data(update));
+}
+
+fn read_cpu_times() -> Option<(u64, u64)> {
+    let stat = std::fs::read_to_string("/proc/stat").ok()?;
+    let line = stat.lines().next()?;
+    let mut fields = line.split_whitespace();
+    if fields.next()? != "cpu" {
+        return None;
+    }
+    let values: Vec<u64> = fields.filter_map(|value| value.parse().ok()).collect();
+    if values.len() < 5 {
+        return None;
+    }
+    let total: u64 = values.iter().sum();
+    let idle = values[3].saturating_add(values[4]);
+    Some((total.saturating_sub(idle), total))
+}
+
+/// Reads `/proc/meminfo` and returns `(percent_used, used_gb, total_gb)`.
+fn read_memory_usage() -> Option<(f64, f64, f64)> {
+    let info = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let mut total = None;
+    let mut available = None;
+    for line in info.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok());
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            available = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse::<u64>().ok());
+        }
+    }
+    let total = total?;
+    let available = available?;
+    if total == 0 {
+        return None;
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let percent_used = total.saturating_sub(available) as f64 / total as f64 * 100.0;
+    // `/proc/meminfo` reports kB; 1024 * 1024 kB are one GiB.
+    #[allow(clippy::cast_precision_loss)]
+    let used_gb = total.saturating_sub(available) as f64 / 1024.0 / 1024.0;
+    #[allow(clippy::cast_precision_loss)]
+    let total_gb = total as f64 / 1024.0 / 1024.0;
+    Some((percent_used, used_gb, total_gb))
+}
+
+/// Adds the "System monitor" window with two gauges, a CPU history chart and a
+/// memory sparkline. All data arrives through `DataUpdate` events.
+///
+/// Growth is anchored so neighbours cannot overlap: the gauges keep their rows
+/// at the top and grow in width (`GROW_HI_X`), the chart grows in width and
+/// height (`GROW_HI_X|GROW_HI_Y`), and the four-row sparkline grows in width and
+/// is pinned to the bottom with a fixed height (`GROW_HI_X|GROW_LO_Y|GROW_HI_Y`;
+/// `GROW_LO_Y` alone would shrink the height). The sparkline is tall enough for
+/// a braille band, so its trend uses the height as vertical resolution. The
+/// minimum size keeps the full content height, so the layout cannot be squeezed
+/// into an overlap.
+fn add_monitor_window(app: &mut Application) {
+    let mut window = Window::new(Rect::new(16, 2, 52, 16), "System monitor").with_min_size(30, 16);
+
+    let thresholds = vec![
+        Threshold::new(70.0, Severity::Warning),
+        Threshold::new(90.0, Severity::Critical),
+    ];
+    window.add(Box::new(
+        Gauge::new(Rect::new(1, 0, 49, 2))
+            .with_data_key("monitor-cpu")
+            .with_spec(GaugeSpec::bar(0.0, "CPU").with_thresholds(thresholds.clone())),
+    ));
+    window.add(Box::new(
+        Gauge::new(Rect::new(1, 2, 49, 2))
+            .with_data_key("monitor-mem")
+            .with_spec(GaugeSpec::bar(0.0, "MEM").with_thresholds(thresholds.clone())),
+    ));
+    window.add(Box::new(
+        LineChart::new(Rect::new(1, 4, 49, 6))
+            .with_data_key("monitor-cpu-chart")
+            .with_title("CPU history (60 s)")
+            .with_unit("%")
+            .with_x_unit(" s")
+            .with_x_range(0.0, 60.0)
+            .with_y_range(0.0, 100.0)
+            .with_legend(true)
+            .with_thresholds(thresholds)
+            .with_series(vec![Series::new("CPU")]),
+    ));
+    window.add(Box::new(
+        Sparkline::new(Rect::new(1, 10, 49, 4))
+            .with_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_LO_Y | GrowMode::GROW_HI_Y)
+            .with_data_key("monitor-mem-spark")
+            .with_title("MEM history (60 s)")
+            .with_unit("%")
+            .with_x_range(0.0, 60.0)
+            .with_y_range(0.0, 100.0)
+            .with_series(vec![Series::new("MEM")]),
+    ));
+
+    app.add_window(window);
 }
 
 /// Adds a plain-underlined control window.

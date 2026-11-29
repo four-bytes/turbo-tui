@@ -4,7 +4,7 @@
 //! the Borland Turbo Vision pattern.
 
 use crate::canvas::Canvas;
-use crate::core::{Position, Rect};
+use crate::core::{PixelOffset, Position, Rect};
 use std::any::Any;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -28,6 +28,12 @@ impl ViewId {
     pub fn new() -> Self {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         ViewId(COUNTER.fetch_add(1, Ordering::Relaxed))
+    }
+
+    /// The numeric value, used as the stable protocol/layer id.
+    #[must_use]
+    pub const fn as_usize(self) -> usize {
+        self.0
     }
 }
 
@@ -372,6 +378,21 @@ pub trait View {
     /// Set the bounding rectangle.
     fn set_bounds(&mut self, bounds: Rect);
 
+    /// Sub-cell refinement of this view's position, in reference pixels.
+    ///
+    /// Only top-level layers (windows, bars, overlays) can be placed between
+    /// cells; nested views inherit their layer origin and return
+    /// [`PixelOffset::ZERO`]. See `docs/ADR-pixel-geometry.md`.
+    fn pixel_offset(&self) -> PixelOffset {
+        PixelOffset::ZERO
+    }
+
+    /// Set the sub-cell refinement of this view's position.
+    ///
+    /// Default implementation ignores it; layer roots delegate to their
+    /// [`ViewBase`].
+    fn set_pixel_offset(&mut self, _offset: PixelOffset) {}
+
     /// Get the growth mode used when the parent container is resized.
     ///
     /// Default returns [`GrowMode::NONE`]: the view keeps its size and only
@@ -642,6 +663,8 @@ pub struct ViewBase {
     id: ViewId,
     /// Bounding rectangle.
     bounds: Rect,
+    /// Sub-cell refinement of the position, in reference pixels.
+    pixel_offset: PixelOffset,
     /// State flags (SF_*).
     state: u16,
     /// Option flags (OF_*).
@@ -669,6 +692,7 @@ impl ViewBase {
         Self {
             id: ViewId::new(),
             bounds,
+            pixel_offset: PixelOffset::ZERO,
             state: SF_VISIBLE,
             options: 0,
             grow_mode: GrowMode::NONE,
@@ -685,6 +709,7 @@ impl ViewBase {
         Self {
             id: ViewId::new(),
             bounds,
+            pixel_offset: PixelOffset::ZERO,
             state: SF_VISIBLE,
             options,
             grow_mode: GrowMode::NONE,
@@ -705,6 +730,29 @@ impl ViewBase {
     #[must_use]
     pub fn bounds(&self) -> Rect {
         self.bounds
+    }
+
+    /// Get the sub-cell offset of this view, in reference pixels.
+    #[must_use]
+    pub fn pixel_offset(&self) -> PixelOffset {
+        self.pixel_offset
+    }
+
+    /// Set the sub-cell offset, normalising it into `0 .. metric` per axis is
+    /// the caller's job (see `docs/ADR-pixel-geometry.md`).
+    pub fn set_pixel_offset(&mut self, offset: PixelOffset) {
+        if self.pixel_offset != offset {
+            self.pixel_offset = offset;
+            self.dirty = true;
+            self.dirty_rect = Some(self.bounds);
+        }
+    }
+
+    /// Builder Lite: set the sub-cell offset and return `self`.
+    #[must_use]
+    pub fn with_pixel_offset(mut self, offset: PixelOffset) -> Self {
+        self.set_pixel_offset(offset);
+        self
     }
 
     /// Get the state flags.
@@ -857,6 +905,14 @@ impl View for ViewBase {
 
     fn draw(&self, _canvas: &mut dyn Canvas, _clip: Rect) {
         // Base implementation draws nothing
+    }
+
+    fn pixel_offset(&self) -> PixelOffset {
+        self.pixel_offset
+    }
+
+    fn set_pixel_offset(&mut self, offset: PixelOffset) {
+        ViewBase::set_pixel_offset(self, offset);
     }
 
     fn handle_event(&mut self, event: &mut Event) {

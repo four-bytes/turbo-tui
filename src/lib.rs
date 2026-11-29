@@ -18,6 +18,11 @@ pub mod theme;
 #[cfg(feature = "json-themes")]
 pub mod theme_json;
 
+// Dual UI protocol, RecordingCanvas, diff engine and input mapping (optional,
+// requires `web` feature; off by default).
+#[cfg(feature = "web")]
+pub mod web;
+
 // Level 1: View abstraction
 pub mod canvas;
 pub mod view;
@@ -99,7 +104,8 @@ pub mod prelude {
     pub use crate::command::*;
     pub use crate::container::Container;
     pub use crate::core::{
-        Buffer, Cell, Color, Link, LinkId, LinkTable, LinkTarget, Modifier, Position, Rect, Style,
+        Buffer, Cell, Color, LayerOrigin, Link, LinkId, LinkTable, LinkTarget, Modifier,
+        PixelOffset, Position, Rect, Style,
     };
     pub use crate::cursor::{CursorShape, CursorStyle};
     pub use crate::data::{

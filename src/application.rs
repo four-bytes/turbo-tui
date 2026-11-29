@@ -537,8 +537,14 @@ impl Application {
     /// [`invalidate_rect`]: Application::invalidate_rect
     pub fn draw(&mut self, canvas: &mut dyn Canvas) -> Option<crate::core::Position> {
         let area = canvas.area();
-        // Use the accumulated dirty rect, or fall back to full area
-        let clip = self.dirty_rect.unwrap_or(area);
+        // Use the accumulated dirty rect, or fall back to full area. Canvases
+        // that need complete layers (the recording canvas) always get the
+        // full area, because a client replaces whole layers.
+        let clip = if canvas.requires_full_frame() {
+            area
+        } else {
+            self.dirty_rect.unwrap_or(area)
+        };
 
         // Collect cursor position before dispatching draws
         let cursor_pos: Option<Position> = if self.overlay_manager.is_empty() {
@@ -552,14 +558,23 @@ impl Application {
 
         // 2. Menu bar (top row) — clipped to dirty region
         if let Some(ref mb) = self.menu_bar {
+            canvas.begin_layer(
+                mb.id(),
+                crate::core::LayerOrigin::new(mb.bounds().as_position(), mb.pixel_offset()),
+            );
             mb.draw(canvas, clip);
+            canvas.end_layer();
         }
 
         // 3. Status bar (bottom row) — clipped to dirty region
         if let Some(ref sl) = self.status_bar {
+            canvas.begin_layer(
+                sl.id(),
+                crate::core::LayerOrigin::new(sl.bounds().as_position(), sl.pixel_offset()),
+            );
             sl.draw(canvas, clip);
+            canvas.end_layer();
         }
-
         // 4. Overlays (above everything) — clipped to dirty region
         self.overlay_manager.draw(canvas, clip);
 
@@ -567,6 +582,74 @@ impl Application {
         self.dirty_rect = None;
 
         cursor_pos
+    }
+
+    /// Records the current view tree as a Dual UI frame (feature `web`).
+    ///
+    /// Draws a complete frame into a [`RecordingCanvas`] and attaches the
+    /// authoritative window-manager state. The resulting [`Frame`] is the input
+    /// of the per-layer diff engine, so the same frame can be published to any
+    /// number of clients.
+    ///
+    /// [`RecordingCanvas`]: crate::web::recording::RecordingCanvas
+    /// [`Frame`]: crate::web::protocol::Frame
+    #[cfg(feature = "web")]
+    pub fn record_frame(
+        &mut self,
+        base_metric: crate::web::protocol::BaseMetric,
+    ) -> crate::web::protocol::Frame {
+        let area = self.desktop.bounds();
+        let mut canvas = crate::web::recording::RecordingCanvas::new(area, base_metric);
+        let cursor = self.draw(&mut canvas);
+        canvas.finish(self.wm_state(), cursor)
+    }
+
+    /// Collects the window-manager state for the Dual UI protocol.
+    #[cfg(feature = "web")]
+    fn wm_state(&self) -> crate::web::protocol::WmState {
+        use crate::view::{SF_MINIMIZED, SF_MODAL};
+
+        let focused = self.desktop.windows().focused_index();
+        let mut windows = Vec::new();
+        for (index, child) in self.desktop.windows().children().iter().enumerate() {
+            let state = child.state();
+            let (title, minimized, maximized) = if let Some(window) =
+                child.as_any().downcast_ref::<crate::window::Window>()
+            {
+                (
+                    window.title().to_owned(),
+                    window.is_minimized(),
+                    window.is_zoomed(),
+                )
+            } else if let Some(dialog) = child.as_any().downcast_ref::<crate::dialog::Dialog>() {
+                (dialog.title().to_owned(), false, false)
+            } else {
+                (String::new(), state & SF_MINIMIZED != 0, false)
+            };
+            windows.push(crate::web::protocol::WindowState {
+                id: child.id().as_usize() as u64,
+                title,
+                bounds: child.bounds().into(),
+                offset: child.pixel_offset().into(),
+                z: u16::try_from(index.min(u16::MAX as usize)).unwrap_or(u16::MAX),
+                state: if minimized {
+                    crate::web::protocol::WindowMode::Minimized
+                } else if maximized {
+                    crate::web::protocol::WindowMode::Maximized
+                } else {
+                    crate::web::protocol::WindowMode::Normal
+                },
+                focused: focused == Some(index),
+                modal: state & SF_MODAL != 0,
+                parent: None,
+            });
+        }
+        crate::web::protocol::WmState {
+            windows,
+            focus: focused
+                .map(|index| self.desktop.windows().children()[index].id().as_usize() as u64),
+            controller: None,
+        }
     }
 
     // -------------------------------------------------------------------------

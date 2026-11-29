@@ -129,7 +129,13 @@ impl OverlayManager {
     /// Draw all overlays (bottom to top).
     pub fn draw(&self, canvas: &mut dyn Canvas, clip: Rect) {
         for overlay in &self.overlays {
+            let bounds = overlay.view.bounds();
+            canvas.begin_layer(
+                overlay.view.id(),
+                crate::core::LayerOrigin::new(bounds.as_position(), overlay.view.pixel_offset()),
+            );
             overlay.view.draw(canvas, clip);
+            canvas.end_layer();
         }
     }
 

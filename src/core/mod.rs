@@ -9,6 +9,6 @@ mod link;
 mod style;
 
 pub use buffer::{Buffer, Cell};
-pub use geometry::{Position, Rect, Size};
+pub use geometry::{LayerOrigin, PixelOffset, Position, Rect, Size};
 pub use link::{Link, LinkId, LinkTable, LinkTarget};
 pub use style::{Color, Modifier, Style};

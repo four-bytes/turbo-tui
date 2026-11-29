@@ -11,7 +11,7 @@
 
 use crate::canvas::Canvas;
 use crate::container::Container;
-use crate::core::{Position, Rect};
+use crate::core::{LayerOrigin, Position, Rect};
 use crate::cursor::CursorShape;
 use crate::theme;
 use crate::view::{Event, EventKind, GrowMode, View, ViewBase, ViewId};
@@ -407,10 +407,33 @@ impl View for Desktop {
     }
 
     fn draw(&self, canvas: &mut dyn Canvas, clip: Rect) {
-        // 1. Background
+        // 1. Background is its own layer so a client can paint the desktop
+        //    independently of the windows above it.
+        canvas.begin_layer(
+            self.base.id(),
+            LayerOrigin::new(self.base.bounds().as_position(), self.base.pixel_offset()),
+        );
         self.draw_background(canvas, clip);
-        // 2. Windows (Container handles Z-order)
-        self.windows.draw(canvas, clip);
+        canvas.end_layer();
+
+        // 2. Windows, back to front (Vec order). Each window is a top-level
+        //    layer rooted at its cell bounds plus its sub-cell offset.
+        for child in self.windows.children() {
+            if child.state() & crate::view::SF_VISIBLE == 0 {
+                continue;
+            }
+            let bounds = child.bounds();
+            let intersection = bounds.intersection(clip);
+            if intersection.width == 0 || intersection.height == 0 {
+                continue;
+            }
+            canvas.begin_layer(
+                child.id(),
+                LayerOrigin::new(bounds.as_position(), child.pixel_offset()),
+            );
+            child.draw(canvas, intersection);
+            canvas.end_layer();
+        }
     }
 
     fn handle_event(&mut self, event: &mut Event) {

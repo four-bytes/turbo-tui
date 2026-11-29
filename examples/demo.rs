@@ -579,12 +579,14 @@ fn read_memory_usage() -> Option<(f64, f64, f64)> {
 ///
 /// Growth is anchored so neighbours cannot overlap: the gauges keep their rows
 /// at the top and grow in width (`GROW_HI_X`), the chart grows in width and
-/// height (`GROW_HI_X|GROW_HI_Y`), and the sparkline grows in width and is
-/// pinned to the bottom with a fixed height (`GROW_HI_X|GROW_LO_Y|GROW_HI_Y`;
-/// `GROW_LO_Y` alone would shrink the height). The minimum size keeps the full
-/// content height, so the layout cannot be squeezed into an overlap.
+/// height (`GROW_HI_X|GROW_HI_Y`), and the four-row sparkline grows in width and
+/// is pinned to the bottom with a fixed height (`GROW_HI_X|GROW_LO_Y|GROW_HI_Y`;
+/// `GROW_LO_Y` alone would shrink the height). The sparkline is tall enough for
+/// a braille band, so its trend uses the height as vertical resolution. The
+/// minimum size keeps the full content height, so the layout cannot be squeezed
+/// into an overlap.
 fn add_monitor_window(app: &mut Application) {
-    let mut window = Window::new(Rect::new(16, 2, 52, 15), "System monitor").with_min_size(30, 15);
+    let mut window = Window::new(Rect::new(16, 2, 52, 16), "System monitor").with_min_size(30, 16);
 
     let thresholds = vec![
         Threshold::new(70.0, Severity::Warning),
@@ -601,7 +603,7 @@ fn add_monitor_window(app: &mut Application) {
             .with_spec(GaugeSpec::bar(0.0, "MEM").with_thresholds(thresholds.clone())),
     ));
     window.add(Box::new(
-        LineChart::new(Rect::new(1, 4, 49, 7))
+        LineChart::new(Rect::new(1, 4, 49, 6))
             .with_data_key("monitor-cpu-chart")
             .with_title("CPU history (60 s)")
             .with_unit("%")
@@ -613,7 +615,7 @@ fn add_monitor_window(app: &mut Application) {
             .with_series(vec![Series::new("CPU")]),
     ));
     window.add(Box::new(
-        Sparkline::new(Rect::new(1, 11, 49, 2))
+        Sparkline::new(Rect::new(1, 10, 49, 4))
             .with_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_LO_Y | GrowMode::GROW_HI_Y)
             .with_data_key("monitor-mem-spark")
             .with_title("MEM history (60 s)")

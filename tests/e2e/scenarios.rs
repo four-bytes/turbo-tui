@@ -1743,7 +1743,9 @@ fn scenario_13_system_monitor_resize_widens_chart() {
 
     // Vertical phase: a fixed-height view anchored to the bottom must grow on
     // both Y axes. With only LO_Y the sparkline would collapse to height 0 and
-    // vanish from the capture.
+    // vanish from the capture. The window starts at its 16-row minimum size and
+    // the drag is clamped by the desktop bottom, so four extra rows are all the
+    // available room.
     let before_spark = grid
         .find_text("MEM history (60 s)")
         .expect("sparkline header before resize");
@@ -1760,7 +1762,7 @@ fn scenario_13_system_monitor_resize_widens_chart() {
         .window_rect("System monitor")
         .expect("System monitor frame not found after vertical resize");
     assert!(
-        taller.height >= after.height + 5,
+        taller.height >= after.height + 4,
         "window did not grow taller: before {after:?}, after {taller:?}"
     );
 
@@ -1782,8 +1784,8 @@ fn scenario_13_system_monitor_resize_widens_chart() {
     );
 
     assert!(
-        after_spark.1 + 1 < taller.bottom(),
-        "sparkline is no longer pinned to the bottom: header row {}, window bottom {}",
+        after_spark.1 + 4 <= taller.bottom(),
+        "the four sparkline rows are not pinned to the bottom: header row {}, window bottom {}",
         after_spark.1,
         taller.bottom()
     );

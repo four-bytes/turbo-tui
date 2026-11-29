@@ -485,33 +485,101 @@ fn draw_sparkline<C: Canvas + ?Sized>(canvas: &mut C, rect: Rect, spec: &ChartSp
     }
 
     let span = y_bounds.1 - y_bounds.0;
-    #[allow(clippy::cast_possible_truncation)]
-    let rows = (spec.series.len() as u16).min(plot.height).max(1);
     let width = usize::from(plot.width);
+    #[allow(clippy::cast_possible_truncation)]
+    let series_count = u16::try_from(spec.series.len().max(1)).unwrap_or(u16::MAX);
+    // A compact sparkline keeps one block row per series. When the widget is
+    // taller than that, every series gets a multi-row band drawn as braille,
+    // so the extra height adds vertical resolution (2 x 4 dots per cell)
+    // instead of leaving blank rows.
+    let band_height = (plot.height / series_count).max(1);
 
-    for (index, series) in spec.series.iter().take(usize::from(rows)).enumerate() {
+    for (index, series) in spec.series.iter().enumerate() {
         #[allow(clippy::cast_possible_truncation)]
-        let row_y = plot.y + plot.height - rows + index as u16;
-        let mut columns: Vec<Option<f64>> = vec![None; width];
-        for point in &series.points {
-            let col = map_column(point.x, x_bounds, width);
-            columns[col] = Some(point.y);
+        let band_y = plot
+            .y
+            .saturating_add((index as u16).saturating_mul(band_height));
+        let band_h = band_height.min(plot.bottom().saturating_sub(band_y));
+        if band_h == 0 {
+            continue;
         }
-        for (col, value) in columns.iter().enumerate() {
-            let Some(value) = value else {
-                continue;
-            };
-            let fraction = if span <= 0.0 {
-                0.0
-            } else {
-                ((value - y_bounds.0) / span).clamp(0.0, 1.0)
-            };
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let level = (fraction * 8.0).round() as usize;
-            let glyph = SPARK_LEVELS[level.clamp(1, 8)];
-            let style = pens.severity(spec.severity_at(*value));
-            #[allow(clippy::cast_possible_truncation)]
-            canvas.put_char(plot.x + col as u16, row_y, glyph, style, clip);
+        if band_h == 1 {
+            let mut columns: Vec<Option<f64>> = vec![None; width];
+            for point in &series.points {
+                let col = map_column(point.x, x_bounds, width);
+                columns[col] = Some(point.y);
+            }
+            for (col, value) in columns.iter().enumerate() {
+                let Some(value) = value else {
+                    continue;
+                };
+                let fraction = if span <= 0.0 {
+                    0.0
+                } else {
+                    ((value - y_bounds.0) / span).clamp(0.0, 1.0)
+                };
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                let level = (fraction * 8.0).round() as usize;
+                let glyph = SPARK_LEVELS[level.clamp(1, 8)];
+                let style = pens.severity(spec.severity_at(*value));
+                #[allow(clippy::cast_possible_truncation)]
+                canvas.put_char(plot.x + col as u16, band_y, glyph, style, clip);
+            }
+            continue;
+        }
+        draw_sparkline_band(
+            canvas,
+            Rect::new(plot.x, band_y, plot.width, band_h),
+            series,
+            x_bounds,
+            y_bounds,
+            pens.series(series.palette),
+            clip,
+        );
+    }
+}
+
+/// Draws one series as a braille polyline filling a multi-row sparkline band.
+fn draw_sparkline_band<C: Canvas + ?Sized>(
+    canvas: &mut C,
+    band: Rect,
+    series: &Series,
+    x_bounds: (f64, f64),
+    y_bounds: (f64, f64),
+    style: Style,
+    clip: Rect,
+) {
+    let width = usize::from(band.width);
+    let height = usize::from(band.height);
+    if width == 0 || height == 0 {
+        return;
+    }
+    let mut mask = vec![0u8; width * height];
+    let mut previous: Option<(i32, i32)> = None;
+    for point in &series.points {
+        let sub_x = map_x_sub(point.x, x_bounds, width);
+        let sub_y = map_y_sub(point.y, y_bounds, height);
+        match previous {
+            Some((from_x, from_y)) => {
+                bresenham(&mut mask, width, height, from_x, from_y, sub_x, sub_y);
+            }
+            None => set_dot(&mut mask, width, height, sub_x, sub_y),
+        }
+        previous = Some((sub_x, sub_y));
+    }
+    for row in 0..height {
+        for col in 0..width {
+            let bits = mask[row * width + col];
+            if bits != 0 {
+                #[allow(clippy::cast_possible_truncation)]
+                canvas.put_char(
+                    band.x + col as u16,
+                    band.y + row as u16,
+                    braille_char(bits),
+                    style,
+                    clip,
+                );
+            }
         }
     }
 }

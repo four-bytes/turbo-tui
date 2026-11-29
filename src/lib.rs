@@ -101,7 +101,7 @@ pub mod prelude {
     pub use crate::scrollbar::{ScrollBar, ScrollBarVisibility};
     pub use crate::syntax::{PlainTextHighlighter, RustHighlighter, SyntaxHighlighter};
     pub use crate::terminal::{Terminal, TestTerminal};
-    pub use crate::theme::{self, ButtonSide};
+    pub use crate::theme::{self, ButtonSide, ScrollbarInactive};
     pub use crate::view::{
         Event, EventKind, GrowMode, OwnerType, View, ViewBase, ViewId, OF_DROP_TARGET,
         OF_POST_PROCESS, OF_PRE_PROCESS, OF_SELECTABLE, OF_TILEABLE, OF_TOP_SELECT, SF_ACTIVE,

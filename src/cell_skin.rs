@@ -11,7 +11,7 @@ use crate::canvas::{
 };
 use crate::core::{Color, Rect, Style};
 use crate::frame::FrameHover;
-use crate::theme::{self, ButtonSide, Theme};
+use crate::theme::{self, ButtonSide, ScrollbarInactive, Theme};
 
 // ============================================================================
 // Scrollbar glyphs (cell fallback)
@@ -180,19 +180,37 @@ impl ButtonTray {
 // Shared helpers
 // ============================================================================
 
-/// Computes the thumb offset in track cells for a scrollbar.
+/// Computes the thumb offset and length in track cells for a scrollbar.
 ///
-/// `position` is `value - min`, `total` is `max - min`, and `track_size` is the
-/// number of cells between the two arrow buttons. The result is clamped to
-/// `0..=track_size-1`; a non-positive track size returns `0`.
+/// `position` is `value - min`, `total` is `max - min`, `track_size` is the
+/// number of cells between the two arrow buttons and `min_len` is the theme's
+/// minimum thumb length. The length is clamped to the track; the offset is
+/// clamped to `0..=track_size - length`, so at `position == total` the thumb
+/// ends on the last track cell. A non-positive track size yields `(0, 0)`.
 #[must_use]
-pub(crate) fn scroll_thumb_position(position: i32, total: i32, track_size: i32) -> i32 {
+pub(crate) fn scroll_thumb_geometry(
+    position: i32,
+    total: i32,
+    track_size: i32,
+    min_len: i32,
+) -> (usize, usize) {
     if track_size <= 0 {
-        return 0;
+        return (0, 0);
     }
+    let len = min_len.max(1).min(track_size);
+    let travel = track_size - len;
     let range = total.max(1);
-    let pos = position * track_size / range;
-    pos.clamp(0, track_size - 1)
+    let pos = if travel == 0 {
+        0
+    } else {
+        // i64 keeps position * travel inside range for every i32 position.
+        let scaled = i64::from(position.max(0)) * i64::from(travel) / i64::from(range);
+        i32::try_from(scaled).unwrap_or(travel).clamp(0, travel)
+    };
+    (
+        usize::try_from(pos).unwrap_or(0),
+        usize::try_from(len).unwrap_or(1),
+    )
 }
 
 /// The style used for everything on a window while it is being dragged/resized.
@@ -505,6 +523,7 @@ pub(crate) fn draw_gadget<C: Canvas + ?Sized>(
 }
 
 /// Cell fallback for [`Canvas::draw_scrollbar`].
+#[allow(clippy::too_many_lines)]
 pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
     canvas: &mut C,
     rect: Rect,
@@ -520,12 +539,29 @@ pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
         return;
     }
 
+    // Hidden inactive scrollbars draw nothing at all: the frame border (or the
+    // ListBox background) already covers the cell.
+    if !spec.active && theme::with_current(|t| t.scrollbar_inactive == ScrollbarInactive::Hidden) {
+        return;
+    }
+
+    // With a zero range there is nothing to scroll: no thumb, muted pens.
+    let disabled = spec.total <= 0;
+
     // Resolve theme styles from the semantic scroll state. Hover is per part:
     // only the hovered arrow gets the hover pen, never both.
     let (track_style, thumb_style, start_style, end_style) = theme::with_current(|t| {
         if spec.dragging {
             let style = dragging_style(t);
             return (style, style, style, style);
+        }
+        if disabled {
+            return (
+                t.scrollbar_track_disabled,
+                t.scrollbar_thumb_disabled,
+                t.scrollbar_arrows_disabled,
+                t.scrollbar_arrows_disabled,
+            );
         }
         if !spec.active {
             return (
@@ -562,8 +598,16 @@ pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
         Orientation::Vertical => i32::from(rect.height.saturating_sub(2)),
         Orientation::Horizontal => i32::from(rect.width.saturating_sub(2)),
     };
-    let thumb_pos =
-        usize::try_from(scroll_thumb_position(spec.position, spec.total, track_size)).unwrap_or(0);
+    let (thumb_pos, thumb_len) = theme::with_current(|t| {
+        let min_len = match orientation {
+            Orientation::Vertical => t.scrollbar_thumb_min_v,
+            Orientation::Horizontal => t.scrollbar_thumb_min_h,
+        };
+        scroll_thumb_geometry(spec.position, spec.total, track_size, i32::from(min_len))
+    });
+    let in_thumb = |offset: usize| {
+        !disabled && offset >= thumb_pos && offset < thumb_pos.saturating_add(thumb_len)
+    };
 
     match orientation {
         Orientation::Vertical => {
@@ -574,7 +618,7 @@ pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
                     (V_UP, start_style)
                 } else if row >= height.saturating_sub(1) {
                     (V_DOWN, end_style)
-                } else if row - 1 == thumb_pos {
+                } else if in_thumb(row - 1) {
                     (V_THUMB, thumb_style)
                 } else {
                     (V_TRACK, track_style)
@@ -590,7 +634,7 @@ pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
                     (H_LEFT, start_style)
                 } else if col >= width.saturating_sub(1) {
                     (H_RIGHT, end_style)
-                } else if col - 1 == thumb_pos {
+                } else if in_thumb(col - 1) {
                     (H_THUMB, thumb_style)
                 } else {
                     (H_TRACK, track_style)
@@ -598,5 +642,40 @@ pub(crate) fn draw_scrollbar<C: Canvas + ?Sized>(
                 canvas.put_char(buf_col, rect.y, ch, style, clip);
             }
         }
+    }
+}
+
+// ============================================================================
+// Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::scroll_thumb_geometry;
+
+    #[test]
+    fn test_scroll_thumb_geometry_default_single_cell() {
+        // Min length 1 → travel 9 on a 10-cell track.
+        assert_eq!(scroll_thumb_geometry(0, 100, 10, 1), (0, 1));
+        assert_eq!(scroll_thumb_geometry(50, 100, 10, 1), (4, 1));
+        assert_eq!(scroll_thumb_geometry(100, 100, 10, 1), (9, 1));
+    }
+
+    #[test]
+    fn test_scroll_thumb_geometry_min_length_at_edges() {
+        // Min length 3 → travel 7, so the last cell is always covered.
+        assert_eq!(scroll_thumb_geometry(0, 100, 10, 3), (0, 3));
+        assert_eq!(scroll_thumb_geometry(50, 100, 10, 3), (3, 3));
+        assert_eq!(scroll_thumb_geometry(100, 100, 10, 3), (7, 3));
+    }
+
+    #[test]
+    fn test_scroll_thumb_geometry_clamps() {
+        // A minimum longer than the track fills it and cannot travel.
+        assert_eq!(scroll_thumb_geometry(50, 100, 2, 5), (0, 2));
+        // No track means no thumb at all.
+        assert_eq!(scroll_thumb_geometry(0, 0, 0, 3), (0, 0));
+        // Out-of-range positions clamp instead of overflowing.
+        assert_eq!(scroll_thumb_geometry(i32::MAX, 100, 10, 3), (7, 3));
     }
 }

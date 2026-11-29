@@ -1361,3 +1361,142 @@ fn changed_cells(before: &Grid, after: &Grid) -> Vec<(u16, u16)> {
     }
     changed
 }
+
+// ---------------------------------------------------------------------------
+// 12 — hidden inactive theme: scrollbar follows window focus (#78)
+// ---------------------------------------------------------------------------
+
+fn is_scrollbar_glyph(symbol: &str) -> bool {
+    matches!(symbol, "▲" | "▼" | "░" | "█")
+}
+
+/// Raises the Welcome window.
+///
+/// The demo puts Welcome's title row at y=4 below the menu bar, and later
+/// windows cover its centred title at this pane size, so click the visible left
+/// end of that title bar instead.
+fn focus_welcome(harness: &Harness) -> bool {
+    harness.click(6, 4);
+    harness.wait_for_text("Welcome", REACTION_TIMEOUT)
+}
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_12_hidden_theme_scrollbars_follow_focus() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+
+    // Locate the Scroll Demo frame and its vertical bar in the default
+    // (bordered) theme; switching themes does not move windows.
+    assert!(
+        harness.click_window_title("Scroll Demo"),
+        "Scroll Demo title not found"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+    let grid = harness.capture();
+    let rect = grid
+        .window_rect("Scroll Demo")
+        .expect("Scroll Demo frame not found");
+    let bar_col = rect.right();
+    let rows: Vec<u16> = ((rect.y + 1)..rect.bottom()).collect();
+    assert!(!rows.is_empty(), "Scroll Demo frame too small");
+    assert!(
+        grid.cell(bar_col, rect.y + 1)
+            .is_some_and(|cell| cell.symbol == "▲"),
+        "focused Scroll Demo must draw its scrollbar before the theme switch"
+    );
+
+    // The Windows themes set `scrollbar_inactive: "hidden"`.
+    assert!(
+        select_theme(&harness, "Windows"),
+        "Windows theme (hidden inactive) not selectable"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        harness.click_window_title("Scroll Demo"),
+        "Scroll Demo title not found after the theme switch"
+    );
+    std::thread::sleep(Duration::from_millis(150));
+
+    let focused = harness.capture();
+    assert!(
+        focused
+            .cell(bar_col, rect.y + 1)
+            .is_some_and(|cell| cell.symbol == "▲"),
+        "hidden theme must still draw the focused scrollbar"
+    );
+
+    // Focusing another window blurs Scroll Demo: the bar must vanish.
+    assert!(focus_welcome(&harness), "Welcome title not found");
+    std::thread::sleep(Duration::from_millis(200));
+    let unfocused = harness.capture();
+    let leftover: Vec<(u16, u16, String)> = rows
+        .iter()
+        .filter_map(|&y| {
+            let cell = unfocused.cell(bar_col, y)?;
+            is_scrollbar_glyph(&cell.symbol).then(|| (bar_col, y, cell.symbol.clone()))
+        })
+        .collect();
+    assert!(
+        leftover.is_empty(),
+        "Windows theme must hide the unfocused scrollbar, still drawn: {leftover:?}"
+    );
+
+    // Refocusing brings it back.
+    assert!(
+        harness.click_window_title("Scroll Demo"),
+        "Scroll Demo title not found on refocus"
+    );
+    std::thread::sleep(Duration::from_millis(200));
+    let again = harness.capture();
+    assert!(
+        again
+            .cell(bar_col, rect.y + 1)
+            .is_some_and(|cell| cell.symbol == "▲"),
+        "focus must bring the hidden scrollbar back"
+    );
+
+    println!("scenario 12: hidden inactive scrollbar disappeared on blur and returned on focus");
+}
+
+// ---------------------------------------------------------------------------
+// 13 — range 0: no thumb, only disabled arrows/track (#78)
+// ---------------------------------------------------------------------------
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_13_range_zero_window_shows_no_thumb() {
+    let Some(harness) = Harness::start() else {
+        return;
+    };
+
+    // Welcome uses `Window::editor()` (both scrollbars) but its content fits
+    // the interior, so both scroll ranges are zero.
+    assert!(focus_welcome(&harness), "Welcome title not found");
+    std::thread::sleep(Duration::from_millis(150));
+    let grid = harness.capture();
+    let rect = grid
+        .window_rect("Welcome")
+        .expect("Welcome frame not found");
+
+    let mut thumbs = Vec::new();
+    for y in rect.y..=rect.bottom() {
+        for x in rect.x..=rect.right() {
+            if grid.cell(x, y).is_some_and(|cell| cell.symbol == "█") {
+                thumbs.push((x, y));
+            }
+        }
+    }
+    assert!(
+        thumbs.is_empty(),
+        "range-0 window must not draw a thumb: {thumbs:?}"
+    );
+    assert!(
+        grid.cell(rect.right(), rect.y + 1)
+            .is_some_and(|cell| cell.symbol == "▲"),
+        "range-0 scrollbar should still draw its (disabled) arrows"
+    );
+
+    println!("scenario 13: range-0 Welcome draws no thumb");
+}

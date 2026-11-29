@@ -27,7 +27,7 @@ pub mod recording;
 pub use diff::{DiffEngine, LatestFrame};
 pub use host::{
     current_skin, generate_token, origin_allowed, tokens_equal, WebBridge, WebConfig, WebHost,
-    WebHostError,
+    WebHostError, WebInfo,
 };
 pub use protocol::{
     BaseMetric, ClientMessage, Frame, Layer, Op, ProtocolError, ServerMessage, WmState,

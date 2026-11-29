@@ -249,6 +249,11 @@
     viewportKey: "",
   };
 
+  // First-connection phases, logged once per socket. Never contains the token
+  // or any session state; it exists to make a slow first paint measurable.
+  const timing = { connectingFrom: 0 };
+  let timingLogged = false;
+
   const layout = {
     cssW: 1,
     cssH: 1,
@@ -442,6 +447,11 @@
 
   function messageOf(error) {
     return error instanceof Error ? error.message : String(error);
+  }
+
+  // Per-connection phase durations, rounded to a tenth of a millisecond.
+  function sinceMs(start) {
+    return Math.round((performance.now() - start) * 10) / 10;
   }
 
   function randomId() {
@@ -1694,6 +1704,20 @@
       paintQueued = false;
       paintScene();
       compose();
+      if (
+        timing.snapshotMs !== undefined && timing.firstPaintMs === undefined
+      ) {
+        timing.firstPaintMs = sinceMs(timing.connectingFrom);
+        if (!timingLogged) {
+          timingLogged = true;
+          console.info("[web] connect timing", {
+            wsUpgradeMs: timing.wsUpgradeMs,
+            welcomeMs: timing.welcomeMs,
+            snapshotMs: timing.snapshotMs,
+            firstPaintMs: timing.firstPaintMs,
+          });
+        }
+      }
     });
   }
 
@@ -1816,6 +1840,27 @@
   }
 
   // ── Connection ──────────────────────────────────────────────────────────
+  // Reads `#token=…` (the access URL written by the host), then removes the
+  // fragment with `replaceState` so the token never stays in the URL or the
+  // browser history. The fragment is never part of an HTTP request.
+  function takeTokenFromLocation() {
+    const match = /(?:^#|&)token=([^&]+)/.exec(location.hash || "");
+    if (!match) return "";
+    let token = "";
+    try {
+      token = decodeURIComponent(match[1]);
+    } catch (_err) {
+      return "";
+    }
+    try {
+      history.replaceState(null, "", location.pathname + location.search);
+    } catch (_err) {
+      // Some privacy modes refuse replaceState; the fragment still never
+      // reaches the server, only the address bar.
+    }
+    return token;
+  }
+
   function readToken() {
     try {
       return sessionStorage.getItem(TOKEN_KEY) ?? "";
@@ -1892,6 +1937,13 @@
       setStatus("idle");
       return;
     }
+    const connectStart = performance.now();
+    timing.connectingFrom = connectStart;
+    timing.wsUpgradeMs = undefined;
+    timing.welcomeMs = undefined;
+    timing.snapshotMs = undefined;
+    timing.firstPaintMs = undefined;
+    timingLogged = false;
     const scheme = location.protocol === "https:" ? "wss" : "ws";
     const url = `${scheme}://${location.host}/ws`;
     setStatus(
@@ -1913,6 +1965,7 @@
 
     socket.addEventListener("open", () => {
       if (state.socket !== socket) return;
+      timing.wsUpgradeMs = sinceMs(connectStart);
       const since = state.lastSeq;
       state.lastSeq = -1;
       state.snapshotApplied = false;
@@ -2078,6 +2131,7 @@
   function handleMessage(message) {
     switch (message.type) {
       case "welcome": {
+        timing.welcomeMs = sinceMs(timing.connectingFrom);
         state.hasSession = true;
         state.role = message.role === "controller" ? "controller" : "viewer";
         state.readOnly = false;
@@ -2126,6 +2180,7 @@
         break;
       }
       case "snapshot": {
+        timing.snapshotMs = sinceMs(timing.connectingFrom);
         state.hasSession = true;
         if (message.skin !== undefined && message.skin !== null) {
           state.skin = message.skin;
@@ -2617,12 +2672,16 @@
 
   setInterval(updateStats, 500);
 
-  const stored = readToken();
-  if (stored) els.token.value = stored;
-
   layoutNow();
   updateStats();
   updatePeerLine();
   updateWmStrip();
   updateRoleUi();
+
+  // An access URL (`#token=…`) is explicit intent: connect immediately. A
+  // token remembered from a previous session only prefills the field.
+  const fragmentToken = takeTokenFromLocation();
+  const stored = fragmentToken || readToken();
+  if (stored) els.token.value = stored;
+  if (fragmentToken) connect();
 })();

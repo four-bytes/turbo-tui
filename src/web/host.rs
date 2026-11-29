@@ -12,12 +12,13 @@
 //! render loop.
 
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::State;
+use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -52,12 +53,46 @@ const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; script-src 'self'; \
 style-src 'self'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; \
 frame-ancestors 'none'";
 
+/// Cache policy for content-addressed assets requested with the live version.
+const IMMUTABLE_CACHE: &str = "public, max-age=31536000, immutable";
+
 const HEX: &[u8; 16] = b"0123456789abcdef";
+
+/// FNV-1a 64-bit offset basis.
+const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+/// FNV-1a 64-bit prime.
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
 const INDEX_HTML: &[u8] =
     include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/dist/index.html"));
 const CLIENT_JS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/dist/client.js"));
 const STYLE_CSS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/web/dist/style.css"));
+
+/// Stable FNV-1a 64-bit hash of `bytes` (usable in `const` context).
+const fn fnv1a_64(bytes: &[u8]) -> u64 {
+    fnv1a_64_seeded(FNV_OFFSET_BASIS, bytes)
+}
+
+/// Continues an FNV-1a 64-bit hash from `seed` over `bytes`.
+const fn fnv1a_64_seeded(seed: u64, bytes: &[u8]) -> u64 {
+    let mut hash = seed;
+    let mut index = 0;
+    while index < bytes.len() {
+        hash ^= bytes[index] as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+        index += 1;
+    }
+    hash
+}
+
+/// Content hash of the two content-addressed assets (JS + CSS).
+const ASSET_HASH: u64 = fnv1a_64_seeded(fnv1a_64(CLIENT_JS), STYLE_CSS);
+
+/// The 16-hex asset version, computed once on first use.
+fn asset_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| format!("{ASSET_HASH:016x}"))
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Configuration
@@ -82,6 +117,11 @@ pub struct WebConfig {
     pub skin: Option<serde_json::Value>,
     /// Maximum concurrent browser connections.
     pub max_clients: usize,
+    /// File the access URL is written to at startup.
+    ///
+    /// `None` uses the default runtime/cache path. The token is part of the
+    /// written URL fragment; the file is removed again on shutdown.
+    pub url_file: Option<PathBuf>,
 }
 
 impl Default for WebConfig {
@@ -98,6 +138,7 @@ impl Default for WebConfig {
             session: String::new(),
             skin: None,
             max_clients: DEFAULT_MAX_CLIENTS,
+            url_file: None,
         }
     }
 }
@@ -137,6 +178,13 @@ impl WebConfig {
     #[must_use]
     pub fn with_skin(mut self, skin: Option<serde_json::Value>) -> Self {
         self.skin = skin;
+        self
+    }
+
+    /// Sets (or clears) the file the access URL is written to.
+    #[must_use]
+    pub fn with_url_file(mut self, path: Option<PathBuf>) -> Self {
+        self.url_file = path;
         self
     }
 }
@@ -267,6 +315,80 @@ fn bind_loopback(bind: SocketAddr) -> Result<std::net::TcpListener, WebHostError
     Ok(listener)
 }
 
+/// Tries to bind the IPv6 loopback on `port`. `None` when IPv6 is unavailable.
+fn bind_ipv6_loopback(port: u16) -> Option<std::net::TcpListener> {
+    let addr = SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port));
+    let listener = std::net::TcpListener::bind(addr).ok()?;
+    listener.set_nonblocking(true).ok()?;
+    Some(listener)
+}
+
+/// Default URL-file candidates: runtime dir first, then the user cache dir.
+fn default_url_file_candidates() -> Vec<PathBuf> {
+    let name = format!("turbo-tui/web-{}.url", std::process::id());
+    let mut candidates = Vec::new();
+    if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") {
+        if !runtime.is_empty() {
+            candidates.push(PathBuf::from(runtime).join(&name));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        if !home.is_empty() {
+            candidates.push(PathBuf::from(home).join(".cache").join(&name));
+        }
+    }
+    candidates
+}
+
+/// Writes `content` to `path` with mode 0600 on Unix, creating parent dirs.
+fn write_url_file_at(path: &Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(content.as_bytes())?;
+        // `mode` is masked by umask, so enforce the exact permissions.
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(path, content)?;
+    }
+    Ok(())
+}
+
+/// Writes the access URL to the first working candidate and returns its path.
+///
+/// A failed startup is never fatal: when no candidate can be written, an
+/// error (token-free) is audited and `None` is returned.
+fn write_url_file(explicit: Option<&Path>, content: &str) -> Option<PathBuf> {
+    let candidates = match explicit {
+        Some(path) => vec![path.to_path_buf()],
+        None => default_url_file_candidates(),
+    };
+    let mut last_error = None;
+    for candidate in candidates {
+        match write_url_file_at(&candidate, content) {
+            Ok(()) => return Some(candidate),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if let Some(error) = last_error {
+        audit(&format!("could not write URL file: {error}"));
+    }
+    None
+}
+
 fn resolve_token(configured: &str) -> Result<String, WebHostError> {
     let token = if configured.is_empty() {
         generate_token()
@@ -352,9 +474,25 @@ impl std::error::Error for WebHostError {
 /// A running web host. Dropping it shuts the server down.
 pub struct WebHost {
     addr: SocketAddr,
+    ipv6: Option<SocketAddr>,
     token: String,
+    access_url: String,
+    url_file: Option<PathBuf>,
     shutdown: Option<oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Owned snapshot of a running host's connection details.
+#[derive(Debug, Clone)]
+pub struct WebInfo {
+    /// The plain loopback URL, e.g. `http://127.0.0.1:7878/`.
+    pub url: String,
+    /// The URL with the bearer token in the fragment.
+    pub access_url: String,
+    /// The bearer token clients must present.
+    pub token: String,
+    /// The file the access URL was written to, when writing succeeded.
+    pub url_file: Option<PathBuf>,
 }
 
 impl WebHost {
@@ -363,6 +501,7 @@ impl WebHost {
     /// # Errors
     /// Returns [`WebHostError`] for a failed bind, a non-loopback address, an
     /// invalid token or a runtime that cannot be started.
+    #[allow(clippy::too_many_lines)]
     pub fn start(config: WebConfig) -> Result<(Self, WebBridge), WebHostError> {
         let WebConfig {
             bind,
@@ -373,9 +512,17 @@ impl WebHost {
             session,
             skin,
             max_clients,
+            url_file,
         } = config;
 
         let listener = bind_loopback(bind)?;
+        let local = listener.local_addr().map_err(WebHostError::Bind)?;
+        // Add an IPv6 loopback sibling when binding an IPv4 loopback address.
+        let ipv6_listener = if local.ip().is_loopback() && local.is_ipv4() {
+            bind_ipv6_loopback(local.port())
+        } else {
+            None
+        };
         let token = resolve_token(&token)?;
         let session = resolve_session(&session);
 
@@ -392,7 +539,8 @@ impl WebHost {
         let desktop = Arc::new(Mutex::new(desktop_size));
         let (input_tx, input_rx) = std::sync::mpsc::channel::<Event>();
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<SocketAddr, WebHostError>>();
+        let (ready_tx, ready_rx) =
+            std::sync::mpsc::channel::<Result<(SocketAddr, Option<SocketAddr>), WebHostError>>();
         let (stop_tx, stop_rx) = watch::channel(false);
 
         let state = HostState {
@@ -415,25 +563,42 @@ impl WebHost {
 
         let thread = std::thread::Builder::new()
             .name("turbo-tui-web".to_owned())
-            .spawn(move || run_host(listener, ready_tx, shutdown_rx, stop_rx, state))
+            .spawn(move || {
+                run_host(
+                    listener,
+                    ipv6_listener,
+                    ready_tx,
+                    shutdown_rx,
+                    stop_rx,
+                    state,
+                );
+            })
             .map_err(WebHostError::Runtime)?;
 
         match ready_rx.recv() {
-            Ok(Ok(addr)) => Ok((
-                Self {
-                    addr,
-                    token,
-                    shutdown: Some(shutdown_tx),
-                    thread: Some(thread),
-                },
-                WebBridge {
-                    frames,
-                    lease,
-                    input: input_rx,
-                    desktop,
-                    clients,
-                },
-            )),
+            Ok(Ok((addr, ipv6))) => {
+                let url = format!("http://{addr}/");
+                let access_url = format!("{url}#token={token}");
+                let written = write_url_file(url_file.as_deref(), &format!("{access_url}\n"));
+                Ok((
+                    Self {
+                        addr,
+                        ipv6,
+                        token,
+                        access_url,
+                        url_file: written,
+                        shutdown: Some(shutdown_tx),
+                        thread: Some(thread),
+                    },
+                    WebBridge {
+                        frames,
+                        lease,
+                        input: input_rx,
+                        desktop,
+                        clients,
+                    },
+                ))
+            }
             Ok(Err(error)) => {
                 let _ = thread.join();
                 Err(error)
@@ -459,6 +624,35 @@ impl WebHost {
         format!("http://{}/", self.addr)
     }
 
+    /// The URL a browser opens with the bearer token in the fragment.
+    #[must_use]
+    pub fn access_url(&self) -> &str {
+        &self.access_url
+    }
+
+    /// The IPv6 loopback address the host also listens on, when available.
+    #[must_use]
+    pub fn ipv6_addr(&self) -> Option<SocketAddr> {
+        self.ipv6
+    }
+
+    /// The file the access URL was written to, when writing succeeded.
+    #[must_use]
+    pub fn url_file(&self) -> Option<&Path> {
+        self.url_file.as_deref()
+    }
+
+    /// Owned snapshot of the host's connection details.
+    #[must_use]
+    pub fn info(&self) -> WebInfo {
+        WebInfo {
+            url: self.url(),
+            access_url: self.access_url.clone(),
+            token: self.token.clone(),
+            url_file: self.url_file.clone(),
+        }
+    }
+
     /// The bearer token clients must present.
     #[must_use]
     pub fn token(&self) -> &str {
@@ -472,6 +666,16 @@ impl WebHost {
         }
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+        if let Some(path) = self.url_file.take() {
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => audit(&format!(
+                    "could not remove URL file {}: {error}",
+                    path.display()
+                )),
+            }
         }
     }
 }
@@ -634,7 +838,8 @@ fn release_lease(state: &HostState, id: u64) {
 
 fn run_host(
     listener: std::net::TcpListener,
-    ready: std::sync::mpsc::Sender<Result<SocketAddr, WebHostError>>,
+    ipv6_listener: Option<std::net::TcpListener>,
+    ready: std::sync::mpsc::Sender<Result<(SocketAddr, Option<SocketAddr>), WebHostError>>,
     shutdown: oneshot::Receiver<()>,
     stop_rx: watch::Receiver<bool>,
     state: HostState,
@@ -666,12 +871,21 @@ fn run_host(
                 return;
             }
         };
+        // The IPv6 sibling is best-effort; a failure never aborts startup.
+        let ipv6 = ipv6_listener.and_then(|listener| {
+            let listener = tokio::net::TcpListener::from_std(listener).ok()?;
+            listener.local_addr().ok().map(|addr| (listener, addr))
+        });
+        let ipv6_addr = ipv6.as_ref().map(|(_, addr)| *addr);
 
         let stop_tx = state.stop.clone();
         let state = Arc::new(state);
         let app = router(Arc::clone(&state));
-        let _ = ready.send(Ok(local));
+        let _ = ready.send(Ok((local, ipv6_addr)));
         audit(&format!("listening on http://{local}/"));
+        if let Some(addr) = ipv6_addr {
+            audit(&format!("also listening on http://{addr}/"));
+        }
 
         let shutdown_task = tokio::spawn(async move {
             let _ = shutdown.await;
@@ -679,6 +893,18 @@ fn run_host(
         });
 
         let graceful = {
+            let mut stop = stop_rx.clone();
+            async move {
+                while !*stop.borrow() {
+                    if stop.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        };
+
+        // Each `axum::serve` needs its own graceful-shutdown future.
+        let graceful_ipv6 = {
             let mut stop = stop_rx.clone();
             async move {
                 while !*stop.borrow() {
@@ -702,6 +928,15 @@ fn run_host(
             tokio::time::sleep(SHUTDOWN_GRACE).await;
         };
 
+        let ipv6_task = ipv6.map(|(listener, _)| {
+            let app = app.clone();
+            tokio::spawn(async move {
+                let _ = axum::serve(listener, app)
+                    .with_graceful_shutdown(graceful_ipv6)
+                    .await;
+            })
+        });
+
         let serve = axum::serve(listener, app).with_graceful_shutdown(graceful);
         tokio::select! {
             result = serve => {
@@ -712,6 +947,9 @@ fn run_host(
             () = hard_stop => {
                 audit("graceful shutdown timed out; forcing stop");
             }
+        }
+        if let Some(task) = ipv6_task {
+            task.abort();
         }
         shutdown_task.abort();
         audit("server stopped");
@@ -742,24 +980,64 @@ fn with_security_headers(mut response: Response) -> Response {
     response
 }
 
-fn asset(body: &'static [u8], content_type: &'static str) -> Response {
+fn asset(body: &'static [u8], content_type: &'static str, cache: &'static str) -> Response {
     let mut response = Response::new(axum::body::Body::from(body));
     response
         .headers_mut()
         .insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
-    with_security_headers(response)
+    let mut response = with_security_headers(response);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static(cache));
+    response
+}
+
+/// Returns the rewritten `index.html` whose asset URLs carry the version hash.
+fn index_body() -> &'static [u8] {
+    static REWRITTEN: OnceLock<Vec<u8>> = OnceLock::new();
+    REWRITTEN.get_or_init(|| {
+        let version = asset_version();
+        let html = String::from_utf8_lossy(INDEX_HTML);
+        html.replace("/client.js", &format!("/client.js?v={version}"))
+            .replace("/style.css", &format!("/style.css?v={version}"))
+            .into_bytes()
+    })
+}
+
+/// Cache policy for an asset request: immutable only for the live version.
+fn cache_for_query(query: Option<&str>) -> &'static str {
+    let Some(query) = query else {
+        return "no-store";
+    };
+    let version = asset_version();
+    let matches_version = query
+        .split('&')
+        .any(|pair| pair.strip_prefix("v=") == Some(version));
+    if matches_version {
+        IMMUTABLE_CACHE
+    } else {
+        "no-store"
+    }
 }
 
 async fn index_html() -> Response {
-    asset(INDEX_HTML, "text/html; charset=utf-8")
+    asset(index_body(), "text/html; charset=utf-8", "no-store")
 }
 
-async fn client_js() -> Response {
-    asset(CLIENT_JS, "text/javascript; charset=utf-8")
+async fn client_js(request: Request) -> Response {
+    asset(
+        CLIENT_JS,
+        "text/javascript; charset=utf-8",
+        cache_for_query(request.uri().query()),
+    )
 }
 
-async fn style_css() -> Response {
-    asset(STYLE_CSS, "text/css; charset=utf-8")
+async fn style_css(request: Request) -> Response {
+    asset(
+        STYLE_CSS,
+        "text/css; charset=utf-8",
+        cache_for_query(request.uri().query()),
+    )
 }
 
 async fn healthz() -> Response {
@@ -927,13 +1205,37 @@ async fn handshake(
     let mut engine = DiffEngine::new();
     engine.set_skin(state.skin.clone());
 
-    if !send_server(socket, &welcome).await {
+    let timing = std::env::var_os("TURBO_TUI_WEB_TIMING").is_some();
+
+    let welcome_start = Instant::now();
+    let sent_welcome = send_server(socket, &welcome).await;
+    let welcome_micros = welcome_start.elapsed().as_micros();
+    if !sent_welcome {
         return None;
     }
+
+    let snapshot_start = Instant::now();
     let newest = stamped_frame(state);
-    if !send_messages(socket, engine.diff(&newest)).await {
+    let messages = engine.diff(&newest);
+    // Extra encode only for the byte count, and only when timing is enabled.
+    let snapshot_bytes = timing.then(|| {
+        messages
+            .iter()
+            .map(|message| message.encode().map_or(0, |text| text.len()))
+            .sum::<usize>()
+    });
+    let sent_snapshot = send_messages(socket, messages).await;
+    let snapshot_micros = snapshot_start.elapsed().as_micros();
+    if !sent_snapshot {
         return None;
     }
+    if let Some(bytes) = snapshot_bytes {
+        audit(&format!(
+            "handshake client {id}: welcome {welcome_micros}µs, \
+             snapshot diff+encode {snapshot_micros}µs, {bytes} bytes"
+        ));
+    }
+
     Some((engine, role))
 }
 
@@ -1271,17 +1573,137 @@ mod tests {
         }
     }
 
-    fn get_healthz(addr: SocketAddr) -> String {
+    #[test]
+    fn test_fnv1a_64_known_vectors() {
+        assert_eq!(fnv1a_64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a_64(b"a"), 0xaf63_dc4c_8601_ec8c);
+        assert_eq!(fnv1a_64(b"foobar"), 0x8594_4171_f739_67e8);
+    }
+
+    #[test]
+    fn test_access_url_uses_ipv4_loopback_and_token_fragment() {
+        let (mut host, _bridge) = WebHost::start(WebConfig::localhost(0)).expect("host starts");
+        assert!(host.url().contains("127.0.0.1"));
+        assert!(!host.url().contains("localhost"));
+        assert!(host.access_url().starts_with(&host.url()));
+        assert!(host
+            .access_url()
+            .ends_with(&format!("#token={}", host.token())));
+
+        let info = host.info();
+        assert_eq!(info.url, host.url());
+        assert_eq!(info.access_url, host.access_url());
+        assert_eq!(info.token, host.token());
+        assert_eq!(
+            info.url_file,
+            host.url_file().map(std::path::Path::to_path_buf)
+        );
+
+        host.shutdown();
+    }
+
+    #[test]
+    fn test_url_file_written_mode_0600_and_removed_on_shutdown() {
+        let path = std::env::temp_dir().join(format!(
+            "turbo-tui-web-{}-{}.url",
+            std::process::id(),
+            generate_token()
+        ));
+        let config = WebConfig::localhost(0).with_url_file(Some(path.clone()));
+        let (mut host, _bridge) = WebHost::start(config).expect("host starts");
+
+        assert_eq!(host.url_file(), Some(path.as_path()));
+        assert!(path.exists(), "URL file must exist while the host runs");
+        let content = std::fs::read_to_string(&path).expect("read URL file");
+        assert!(content.starts_with("http://127.0.0.1:"));
+        assert!(content.contains(&format!("#token={}", host.token())));
+        assert_eq!(content, format!("{}\n", host.access_url()));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path)
+                .expect("stat URL file")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "URL file must be owner-only");
+        }
+
+        host.shutdown();
+        host.shutdown();
+        assert!(!path.exists(), "URL file must be removed on shutdown");
+    }
+
+    #[test]
+    fn test_loopback_bind_also_listens_on_ipv6() {
+        let (mut host, _bridge) = WebHost::start(WebConfig::localhost(0)).expect("host starts");
+        match host.ipv6_addr() {
+            Some(addr) => {
+                assert!(addr.ip().is_loopback(), "IPv6 sibling must be loopback");
+                let response = http_get(addr, "/healthz");
+                assert!(
+                    response.starts_with("HTTP/1.1 200"),
+                    "IPv6 sibling did not answer: {response}"
+                );
+            }
+            None => eprintln!("IPv6 loopback unavailable; IPv6 listener test skipped"),
+        }
+        host.shutdown();
+    }
+
+    #[test]
+    fn test_asset_cache_headers_are_immutable_for_hashed_urls() {
+        let (mut host, _bridge) = WebHost::start(WebConfig::localhost(0)).expect("host starts");
+        let index = http_get(host.addr(), "/");
+        assert!(
+            index
+                .to_ascii_lowercase()
+                .contains("cache-control: no-store"),
+            "index must not be cached: {index}"
+        );
+
+        let js_url = extract_asset_url(&index, "/client.js").expect("hashed client.js URL");
+        let css_url = extract_asset_url(&index, "/style.css").expect("hashed style.css URL");
+        assert_ne!(js_url, "/client.js");
+        assert_ne!(css_url, "/style.css");
+
+        let hashed_js = http_get(host.addr(), &js_url).to_ascii_lowercase();
+        assert!(hashed_js.contains("cache-control: public, max-age=31536000, immutable"));
+        let plain_js = http_get(host.addr(), "/client.js").to_ascii_lowercase();
+        assert!(plain_js.contains("cache-control: no-store"));
+
+        let hashed_css = http_get(host.addr(), &css_url).to_ascii_lowercase();
+        assert!(hashed_css.contains("cache-control: public, max-age=31536000, immutable"));
+        let plain_css = http_get(host.addr(), "/style.css").to_ascii_lowercase();
+        assert!(plain_css.contains("cache-control: no-store"));
+
+        host.shutdown();
+    }
+
+    fn http_get(addr: SocketAddr, path: &str) -> String {
         use std::io::{Read, Write};
         let mut stream = std::net::TcpStream::connect(addr).expect("connect");
         stream
             .write_all(
-                format!("GET /healthz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
+                format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
                     .as_bytes(),
             )
             .expect("write request");
         let mut response = String::new();
         stream.read_to_string(&mut response).expect("read response");
         response
+    }
+
+    fn get_healthz(addr: SocketAddr) -> String {
+        http_get(addr, "/healthz")
+    }
+
+    /// Extracts a `base?v=...` path from the HTML, up to the closing quote.
+    fn extract_asset_url(html: &str, base: &str) -> Option<String> {
+        let needle = format!("{base}?v=");
+        let start = html.find(&needle)?;
+        let end = html[start..].find('"')? + start;
+        Some(html[start..end].to_owned())
     }
 }

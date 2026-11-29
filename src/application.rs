@@ -370,6 +370,49 @@ impl Application {
         }
     }
 
+    /// The application's screen rectangle.
+    #[must_use]
+    pub fn screen_size(&self) -> Rect {
+        self.screen_size
+    }
+
+    /// Invalidates only the region an input event can affect.
+    ///
+    /// Keyboard events affect the focused window; mouse events affect the
+    /// topmost window under the pointer. Resize and every other event may
+    /// change the whole layout and fall back to the full screen. This is the
+    /// *additional* region for events whose views do not mark themselves
+    /// dirty; [`dispatch`](Application::dispatch) still unions the rectangles
+    /// of views that do.
+    pub fn invalidate_event_region(&mut self, event: &Event) {
+        let rect = match &event.kind {
+            EventKind::Key(_) => self.focused_window_rect().unwrap_or(self.screen_size),
+            EventKind::Mouse(mouse) => self
+                .topmost_window_at(Position::new(mouse.column, mouse.row))
+                .unwrap_or(self.screen_size),
+            _ => self.screen_size,
+        };
+        self.invalidate_rect(rect);
+    }
+
+    /// Bounds of the focused window, if any.
+    fn focused_window_rect(&self) -> Option<Rect> {
+        let windows = self.desktop.windows();
+        let index = windows.focused_index()?;
+        windows.child_at(index).map(View::bounds)
+    }
+
+    /// Bounds of the front-most window containing `position`, if any.
+    fn topmost_window_at(&self, position: Position) -> Option<Rect> {
+        self.desktop
+            .windows()
+            .children()
+            .iter()
+            .rev()
+            .find(|view| view.bounds().contains(position))
+            .map(|view| view.bounds())
+    }
+
     /// Take the last unhandled command, if any.
     ///
     /// Returns the command ID and clears it. This allows the consumer
@@ -2575,5 +2618,60 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_browser_key_event_invalidates_only_focused_window() {
+        use crate::input_line::InputLine;
+
+        let window_rect = Rect::new(10, 4, 20, 10);
+        let mut app = Application::new(screen());
+        let mut window = Window::new(window_rect, "Input");
+        window.add(Box::new(InputLine::new(Rect::new(1, 1, 18, 1))));
+        app.add_window(window);
+        app.dirty_rect = None;
+
+        let mut event = Event::key(crossterm::event::KeyEvent::from(
+            crossterm::event::KeyCode::Char('a'),
+        ));
+        app.invalidate_event_region(&event);
+        app.dispatch(&mut event);
+
+        assert_eq!(
+            app.dirty_rect,
+            Some(window_rect),
+            "a key event must only repaint the focused window"
+        );
+    }
+
+    #[test]
+    fn test_browser_mouse_event_invalidates_topmost_window() {
+        let back = Rect::new(2, 2, 40, 10);
+        let front = Rect::new(10, 4, 40, 10);
+        let mut app = Application::new(screen());
+        app.add_window(Window::new(back, "Back"));
+        app.add_window(Window::new(front, "Front"));
+        app.dirty_rect = None;
+
+        // Inside both windows; the front (last) one must win.
+        let inside = Event::mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 12,
+            row: 6,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.invalidate_event_region(&inside);
+        assert_eq!(app.dirty_rect, Some(front));
+
+        // Menu/status row outside every window → full screen.
+        app.dirty_rect = None;
+        let bar = Event::mouse(MouseEvent {
+            kind: MouseEventKind::Moved,
+            column: 75,
+            row: 0,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.invalidate_event_region(&bar);
+        assert_eq!(app.dirty_rect, Some(Rect::new(0, 0, 80, 24)));
     }
 }

@@ -33,9 +33,9 @@ in `web/dist/` are the source of truth; the Rust build must not regenerate them.
 
 ## Connection and authentication
 
-The token is entered once in the password field. It is stored in
-`sessionStorage` under `turbo-tui.token` and used only as a WebSocket
-subprotocol:
+The token is entered once in the password field (or comes from the access URL).
+It is stored in `sessionStorage` under `turbo-tui.token` and used only as a
+WebSocket subprotocol:
 
 ```text
 new WebSocket(
@@ -44,15 +44,23 @@ new WebSocket(
 )
 ```
 
-- The token is **never** placed in the URL, a query string or a cookie, so it
-  cannot leak through history, referrers or server access logs.
-- The token therefore has to consist of RFC 6455 token characters (letters,
-  digits, `-._~+/` and similar). A token with spaces or control characters
-  cannot be sent as a subprotocol and is rejected by the browser.
-- The server is expected to compare the token in constant time and to reject a
-  missing, wrong or foreign `Origin` (Stage L security in the ADR).
-- The field is prefilled from `sessionStorage` on reload; connecting is still a
-  deliberate click.
+- The host writes an **access URL** with the token in the fragment
+  (`http://127.0.0.1:7878/#token=<token>`). The client reads it once, stores it
+  in `sessionStorage`, and strips it with `history.replaceState` before opening
+  the socket. A fragment is never sent to the server, so it cannot appear in a
+  request, a Referer or a server access log; removing it before the socket also
+  keeps it out of the visible address bar for the rest of the session.
+- With a fragment token the page connects immediately; a token merely restored
+  from `sessionStorage` only prefills the field, so a click is still deliberate.
+- The token never goes into a query string or a cookie. It has to consist of
+  RFC 6455 token characters (letters, digits, `-._~+/` and similar); a token
+  with spaces or control characters cannot be sent as a subprotocol and is
+  rejected by the browser.
+- The server compares the token in constant time and rejects a missing, wrong
+  or foreign `Origin` (Stage L security in the ADR).
+- The first connection logs one `console.info("[web] connect timing", { … })`
+  line with `wsUpgradeMs`, `welcomeMs`, `snapshotMs` and `firstPaintMs`. It
+  contains no token and no session data.
 
 After the upgrade the server sends `welcome` and then a full `snapshot`. The
 client answers `welcome` with:

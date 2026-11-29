@@ -24,17 +24,23 @@ default build gains no dependencies.
 cargo run --example demo --features web
 ```
 
-The demo prints a one-time startup block to stderr:
+The demo prints a one-time startup block to stderr (the two `[web] listening`
+audit lines are printed by the host before it):
 
 ```text
 [web] Dual UI ready: http://127.0.0.1:7878/
 [web] token: <token>
 [web] role: read-only (pass --web-control to allow browser input)
+[web] access URL: http://127.0.0.1:7878/#token=<token>
+[web] URL file: /run/user/1000/turbo-tui/web-1234.url (mode 0600)
 ```
 
-Open the URL and paste the token into the page's token field. The token is
-stored in `sessionStorage` and used only as a WebSocket subprotocol — never in
-the URL.
+Open the printed `127.0.0.1` URL — never `localhost`. Opening the **access URL**
+carries the token in the fragment and connects without a paste; the client reads
+it, stores it in `sessionStorage` and removes it from the address bar with
+`history.replaceState` before the socket opens, so it never reaches a request,
+a server log or the browser history. Without the fragment, paste the token into
+the page's token field once. The token is used only as a WebSocket subprotocol.
 
 Flags (all optional):
 
@@ -50,6 +56,79 @@ connection holds one controller lease — move a window in the browser and it
 moves in the terminal, type in the browser and the focused terminal widget
 receives the keys, and the other way round.
 
+## URL and token visibility
+
+A line printed before the TUI starts is overwritten by the alternate screen, so
+the URL and token are also available where they stay usable:
+
+- **In the TUI.** The demo adds a **Web** entry to the status bar and
+  Help → "Web access…". It opens a small window with the plain URL, the token,
+  the access URL (token in the fragment) and the URL-file path. The text is
+  ordinary rendered text (mouse-selectable in the terminal); the *Copy URL* and
+  *Copy token* buttons write through the internal clipboard and, where the
+  terminal supports it, OSC 52 (`TURBO_TUI_CLIPBOARD=on|off|auto` overrides the
+  detection, exactly as for `Memo`/`Editor` copy).
+- **A file.** `WebHost::start` writes the access URL to
+  `$XDG_RUNTIME_DIR/turbo-tui/web-<pid>.url` (fallback `~/.cache/turbo-tui/`),
+  creating the directory, with mode `0600` on Unix. It contains one line:
+  `http://127.0.0.1:<port>/#token=<token>`. The file is removed on a graceful
+  exit (`WebHost::shutdown`/`Drop`). A process killed with `SIGKILL` cannot run
+  that cleanup and leaves a stale file; the token in it is already dead, and
+  the next run uses a new pid-based name. `$XDG_RUNTIME_DIR` is normally wiped
+  at logout.
+- **On exit.** After the alternate screen is gone, the demo prints the access
+  URL and the token once more to stderr, so they survive in a log:
+  `[web] session ended — reopen: …` and `[web] token: …`.
+- **Library API.** `WebHost::url()`, `WebHost::access_url()`,
+  `WebHost::url_file()`, `WebHost::ipv6_addr()` and `WebHost::info()` (an owned
+  `WebInfo { url, access_url, token, url_file }`) let an application show the
+  connection details its own way. `WebHost::url()` renders the address the host
+  is actually bound to; the demo binds IPv4 loopback, so its URL is always
+  `127.0.0.1` and never `localhost` (an explicit `[::1]` bind shows `[::1]`).
+- The token is printed in exactly those places: the startup banner, the access
+  URL/file, the in-TUI window, the exit line, and the `token.<tok>` WebSocket
+  subprotocol. No audit/trace line contains it.
+
+## Open from Windows (WSL2)
+
+WSL2 in NAT mode forwards Windows `localhost` to the WSL side, but Windows
+browsers try `::1` first while the relay is IPv4. That failed first attempt is
+the most likely cause of a "slow first connect" from a Windows browser.
+
+What the host does now:
+
+- It prints and writes only `127.0.0.1` URLs.
+- When bound to IPv4 loopback it **also listens on `[::1]`** on the same port.
+  A missing IPv6 stack is not fatal (the listener is skipped), and no
+  non-loopback address is ever bound — that stays #45.
+- The bundle URLs carry a content hash and are served with
+  `Cache-Control: public, max-age=31536000, immutable`, so a reload does not
+  re-fetch the ~80 KB client over the WSL relay. HTML stays `no-store`.
+
+Verification, run from inside this WSL2 instance against the demo on a free WSL
+port (WSL localhost forwarding, NAT mode):
+
+| Probe from WSL via `powershell.exe` | Result |
+|---|---|
+| `Invoke-WebRequest http://127.0.0.1:<port>/healthz` | **200** |
+| `Invoke-WebRequest http://localhost:<port>/healthz` | **200** |
+| `Invoke-WebRequest http://[::1]:<port>/healthz` | **200** |
+| `curl http://[::1]:<port>/healthz` (inside WSL) | **200** |
+
+So on this machine Windows reaches the port through both address families via
+the relay, and binding the IPv6 loopback removes the failing first attempt.
+If forwarding is disabled or an enterprise firewall blocks it:
+
+- **Mirrored networking (recommended):** add to `%UserProfile%\.wslconfig`
+  ```ini
+  [wsl2]
+  networkingMode=mirrored
+  ```
+  `wsl --shutdown` and restart. Windows and WSL then share `127.0.0.1`
+  directly, and the localhost-only default stays intact.
+- Alternatively open the WSL IP (`hostname -I`) — that requires a
+  non-loopback bind, which is deliberately **not** part of Stage L (#45).
+
 ## Security defaults (Stage L)
 
 Stage L is the local stage of the ADR's two-stage security model (Stage O,
@@ -59,8 +138,10 @@ remote access, is #45). What the host enforces today:
   `WebHostError::NonLoopback` at startup. Opening the port for remote access is
   #45.
 - **Token required.** A random 32-hex token at startup, or `--web-token`. The
-  comparison is constant-time (`tokens_equal`). The token is never placed in a
-  URL, a query string or a cookie.
+  comparison is constant-time (`tokens_equal`). The token never goes into a
+  query string or a cookie and is never sent to the server in a URL. The access
+  URL carries it in the **fragment** (`#token=…`), which browsers do not send;
+  the client strips it with `history.replaceState` before opening the socket.
 - **Token transport.** A WebSocket subprotocol entry `token.<token>` — the
   browser `WebSocket` API cannot set headers — or an `Authorization: Bearer`
   header for CLI clients. The server selects the subprotocol `turbo-tui.v1`.
@@ -78,11 +159,14 @@ remote access, is #45). What the host enforces today:
   the connection or rejects the message.
 - **HTTP headers.** `Content-Security-Policy: default-src 'self'` (plus
   `script-src`/`style-src`/`connect-src 'self'`, `img-src 'self' data:`,
-  `base-uri 'none'`, `frame-ancestors 'none'`) and `Cache-Control: no-store` on
-  the served assets.
+  `base-uri 'none'`, `frame-ancestors 'none'`) on every response. `/` stays
+  `Cache-Control: no-store`; `/client.js` and `/style.css` are `no-store` at
+  their bare URL and `public, max-age=31536000, immutable` only when the query
+  matches the current content hash (`?v=<16 hex>`).
 - **Audit.** Connect/disconnect, auth failures, role changes and rejected
   messages are logged to stderr as `[web] …` lines — without the token. The
-  token itself is printed exactly once, in the demo's startup banner.
+  token is only printed where a human needs it (startup banner, access URL,
+  URL file, Web window, exit line).
 
 ## SSH tunnel recipe
 
@@ -141,10 +225,59 @@ does not touch sockets. The bridge between the two (`WebBridge`) is:
   v1 replaces layers wholesale), but it saves and restores the application's
   partial-invalidation rectangle, so the web recording never widens the
   terminal's next repaint.
+- **Browser input invalidates only its region.** The terminal path still marks
+  the full screen on a key/mouse event; the browser path calls
+  `Application::invalidate_event_region` instead, which targets the focused
+  window for keys and the topmost window under the pointer for mouse events
+  (menu bar/status line/desktop background keep the full-screen fallback).
+  `dispatch` still unions every rect a view marked itself, so a live chart
+  stays tight. A keystroke in one window therefore repaints that window, not
+  every window behind it.
 
 ## Measurements
 
 Method and numbers, all measured on the build machine (loopback, this repo).
+
+### First connect: phase breakdown before/after
+
+Same Deno harness, same machine, demo on `--web-port 0` with a tmux TTY, five
+fresh connections, median of the runs. "Total" is WS construction → first
+`snapshot`; the HTTP fetches happen before the socket opens.
+
+| Phase | Before | After | Note |
+|---|---|---|---|
+| `GET /` | 0.83 ms / 1,559 B | 0.59 ms / 1,597 B | HTML now carries `?v=<hash>` |
+| `/client.js` | 0.78 ms / 79,290 B, `no-store` | 0.88 ms / 81,565 B, `immutable` | +~2 KB timing/auto-connect code |
+| `/style.css` | 0.53 ms / 4,884 B, `no-store` | 0.72 ms / 4,884 B, `immutable` | same bytes |
+| WebSocket upgrade (`open`) | 0.87 ms | 0.94 ms | cold first run: 7.25 ms |
+| `open` → `welcome` | 0.09 ms | 0.19 ms | |
+| `welcome` → `snapshot` | 1.97 ms | 2.77 ms | snapshot 32,763 B (was 33,357 B) |
+| `JSON.parse(snapshot)` | 0.27 ms | 0.41 ms | |
+| **total to snapshot** | **3.26 ms** | **4.26 ms** | min 2.54 / 3.32 ms |
+| first paint (client log) | not instrumented | `console.info("[web] connect timing", …)` | see below |
+
+The loopback steady-state numbers are within run-to-run noise; the connect is
+dominated by the WebSocket upgrade and the snapshot serialization, not by the
+bundle. The changes that address the reported "slow initial connect from
+Windows" are therefore:
+
+- **`localhost` no longer loses the first attempt.** Windows browsers resolve
+  `localhost` to `::1` first; the host bound only `127.0.0.1` before. It now
+  also listens on `[::1]` (verified from Windows: both families return 200).
+- **The bundle is cacheable.** A reload served from the immutable cache skips
+  the ~80 KB `/client.js` over the WSL relay entirely; before, every load was
+  `no-store` and re-downloaded it.
+- **No blocking font.** The client uses the platform monospace stack
+  (`ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono", …`);
+  there is no web-font request to wait for, and no `document.fonts.ready`
+  barrier before the first paint.
+- **The snapshot is sent immediately after auth** — `welcome` then `snapshot`
+  on the same connection task, before the per-frame loop starts. Server-side
+  `TURBO_TUI_WEB_TIMING=1` measured `welcome 32–107 µs`, `snapshot diff+encode
+  2.46–3.31 ms` (32,763 B).
+- **Client timing marks** (`[web] connect timing` in the browser console)
+  record `wsUpgradeMs`, `welcomeMs`, `snapshotMs` and `firstPaintMs` per
+  connection; they are the browser-side half of this table.
 
 ### Payload over a real WebSocket
 
@@ -222,11 +355,18 @@ no tunnel number in the table above. To reproduce on a host with sshd:
 - `resync_request` → `resync` + `snapshot`,
 - controller lease transfer on disconnect,
 - the byte measurement described above,
-- HTTP headers: CSP and `Cache-Control: no-store` on `/`.
+- HTTP headers: CSP on every asset, `no-store` on `/` and on bare asset URLs,
+  `immutable` for the content-hashed `?v=` bundle URLs,
+- the access URL (`127.0.0.1`, `#token=` fragment) and `WebInfo`,
+- the URL file: content, mode `0600`, and removal on `shutdown()`,
+- the `[::1]` listener answering `/healthz` next to `127.0.0.1`.
 
 Unit tests in `src/web/host.rs`: token generation/validation,
 constant-time compare, the origin-allowance matrix, loopback bind +
-`/healthz`, non-loopback bind refusal and invalid-token refusal.
+`/healthz`, non-loopback bind refusal and invalid-token refusal; plus the
+URL-file lifecycle, the IPv6 sibling listener, the asset cache matrix and the
+FNV-1a content hash. `src/application.rs` covers the scoped invalidation
+(key → focused window, mouse → topmost window, bar row → full screen).
 
 ## Out of scope (Stage L)
 

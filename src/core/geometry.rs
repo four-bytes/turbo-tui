@@ -198,6 +198,63 @@ pub struct Size {
     pub height: u16,
 }
 
+/// A sub-cell offset of a layer origin, in reference (base) pixels.
+///
+/// The value is normalised to `0 .. metric` per axis: the whole number of
+/// cells lives in the layer's cell origin, only the remainder is stored here.
+/// This is the canonical input form from the Dual UI protocol
+/// (`docs/ADR-pixel-geometry.md`).
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PixelOffset {
+    /// Horizontal offset in reference pixels.
+    pub x: u16,
+    /// Vertical offset in reference pixels.
+    pub y: u16,
+}
+
+impl PixelOffset {
+    /// No offset — the layer sits exactly on the cell grid.
+    pub const ZERO: Self = Self { x: 0, y: 0 };
+
+    /// Creates an offset.
+    #[must_use]
+    pub const fn new(x: u16, y: u16) -> Self {
+        Self { x, y }
+    }
+
+    /// Whether both axes are zero.
+    #[must_use]
+    pub const fn is_zero(self) -> bool {
+        self.x == 0 && self.y == 0
+    }
+}
+
+/// The origin of a top-level layer: a cell position plus a sub-cell offset.
+///
+/// `surface_origin = cell × metric + offset`. Only top-level layers (windows,
+/// bars, overlays) carry an origin; nested views inherit it.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct LayerOrigin {
+    /// Whole-cell position of the layer in layout space.
+    pub cell: Position,
+    /// Sub-cell remainder of the layer position, in reference pixels.
+    pub offset: PixelOffset,
+}
+
+impl LayerOrigin {
+    /// An origin on the cell grid.
+    pub const ZERO: Self = Self {
+        cell: Position::ORIGIN,
+        offset: PixelOffset::ZERO,
+    };
+
+    /// Creates a layer origin.
+    #[must_use]
+    pub const fn new(cell: Position, offset: PixelOffset) -> Self {
+        Self { cell, offset }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

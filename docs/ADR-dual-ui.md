@@ -487,3 +487,70 @@ Risks and mitigations:
 - `VISION.md` §1–§7; `ROADMAP.md` → "Rendering Backend & Runtime".
 - Local files: `src/canvas.rs`, `src/application.rs`, `src/container/dispatch.rs`, `Cargo.toml`,
   `docs/PLAN-backend-canvas.md`.
+
+## Addendum (#42) — decisions implemented in v1
+
+`RecordingCanvas`, the protocol types, the diff engine and the input mapping are
+implemented behind feature `web` (`src/web/`). The ADR above leaves a few
+details open; v1 settles them as follows. All are additive within `protocol: 1`.
+
+1. **Op styles carry resolved colours, not pen names.** `WireStyle` is
+   `{ fg, bg, attrs }`, where the colours use `WireColor`
+   (`reset | named{name} | rgb{r,g,b} | indexed{index}`) and `attrs` is a list
+   of modifier names (`bold`, `dim`, `italic`, `underlined`, `slow_blink`,
+   `rapid_blink`, `reversed`, `hidden`, `crossed_out`). v1 has no pen
+   vocabulary that a client could resolve, and sending resolved values means a
+   client needs no skin to paint a layer. When #48 ships a pen set, a `pen`
+   field can be added next to the resolved colours.
+2. **`set_style` gets its own `style` op.** The ADR's op list has no primitive
+   for patching glyph attributes (selections, hover bands). A `fill`/`text` op
+   would replace the glyphs, so v1 adds `{ "op": "style", "rect", "style" }`,
+   which merges the style over the layer's already-drawn cells.
+3. **Key codes are a tagged enum, not a Rust debug string.** The sketch shows
+   `"code": "Char('a')"`. v1 uses
+   `{ "code": "char", "ch": "a" }`, `{ "code": "function", "n": 10 }` and named
+   variants (`enter`, `tab`, `esc`, `page_up`, …) so no client parses Rust
+   syntax.
+4. **`seq` is on every server message**, including `welcome` (which uses `0`).
+   The sketch's welcome example omits it; a uniform envelope is simpler and
+   the ordering rule (`discard seq ≤ last_seq`) then has one meaning.
+5. **`skin` is optional in the snapshot.** `ServerKind::Snapshot.skin` is
+   `Option<serde_json::Value>`; #42 records no skin (theme JSON is #48 work) and
+   #43 fills it when the host has one. Clients must tolerate `null`.
+6. **Cursor updates are separate from the layer.** A keystroke that moves the
+   caret emits one `layer` plus one `cursor` message, never a second layer. The
+   AC wording "typing → only the affected layer" is implemented as "no WM
+   state and no other layer"; the caret is its own small message, as designed.
+7. **Paste maps to character key events.** `EventKind` has no paste variant and
+   adding one would be a public API change outside #42. `input::map_event`
+   expands `paste` into `Char`/`Enter`/`Tab` presses (with `SHIFT` for
+   uppercase). When a `Paste` event kind exists, it can be mapped directly.
+8. **Revisions are assigned by the diff engine**, not by the recorder. A layer
+   carries `rev: 0` in a recorded `Frame`; `DiffEngine` increments and stamps
+   the rev only when a layer is actually sent, so an unsent change never moves
+   a client's rev backwards. A snapshot stamps the current rev of every layer.
+9. **Layer roots are announced by the window manager, not by `Container`.**
+   `Desktop::draw` wraps the background and each window in
+   `begin_layer(id, origin)`; `Application::draw` wraps the menu bar and status
+   bar; `OverlayManager::draw` wraps each overlay. Nested containers do not open
+   layers. `Canvas::begin_layer`/`end_layer` with `LayerOrigin` and
+   `Canvas::requires_full_frame` are additive trait methods with defaults, so
+   third-party canvases keep compiling. `requires_full_frame` makes the
+   recording pass use the full desktop instead of the dirty rectangle; a
+   recorded layer must always be complete because v1 replaces it wholesale.
+10. **`RecordingCanvas` is layer-local.** Shape ops are base pixels relative to
+    the layer origin (`(cell − origin.cell) × base_metric`); text ops keep a
+    layer-local cell origin. The layer's `offset` (sub-cell part, in base
+    pixels) is carried in the layer origin and WM state, never applied inside
+    ops.
+11. **Measurement (bytes per action, v1 whole-layer JSON).** Test
+    `test_bytes_per_keystroke_and_drag_are_measured` records a 60 × 12 window
+    with one `InputLine`:
+    - one keystroke: **1,322 bytes** (one `layer` + one `cursor`),
+    - one window move: **1,556 bytes** (one `wm` + one `layer`).
+
+    This is far below the level where a binary encoding or the v2 sub-layer
+    diff is worth building for small edits; it is the baseline #43 measures
+    transport and latency against. A 200 × 50 editor layer will be larger
+    (whole-layer replacement is the ADR's known trade-off); the v2
+    `layer_patch` capability remains the documented escape hatch.

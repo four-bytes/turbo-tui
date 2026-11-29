@@ -14,6 +14,9 @@ readme = "README.md"
 [features]
 default = ["json-themes"]
 json-themes = ["dep:serde", "dep:serde_json"]
+# Dual UI protocol + RecordingCanvas. Off by default: the default build gains
+# no dependencies.
+web = ["dep:serde", "dep:serde_json"]
 
 [dependencies]
 crossterm = "0.28"

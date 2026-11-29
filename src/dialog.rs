@@ -151,6 +151,15 @@ impl View for Dialog {
         self.window.set_bounds(bounds);
     }
 
+    fn pixel_offset(&self) -> crate::core::PixelOffset {
+        self.window.pixel_offset()
+    }
+
+    fn set_pixel_offset(&mut self, offset: crate::core::PixelOffset) {
+        self.base.set_pixel_offset(offset);
+        self.window.set_pixel_offset(offset);
+    }
+
     fn draw(&self, canvas: &mut dyn Canvas, clip: Rect) {
         if !self.open {
             return;

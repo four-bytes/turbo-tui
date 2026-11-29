@@ -1,0 +1,604 @@
+{
+  "cursor": null,
+  "layers": [
+    {
+      "id": 0,
+      "ops": [
+        {
+          "ch": " ",
+          "id": 0,
+          "op": "fill",
+          "rect": {
+            "height": 480,
+            "width": 800,
+            "x": 0,
+            "y": 0
+          },
+          "style": {
+            "bg": {
+              "b": 24,
+              "g": 24,
+              "kind": "rgb",
+              "r": 24
+            },
+            "fg": {
+              "kind": "named",
+              "name": "dark_gray"
+            }
+          }
+        }
+      ],
+      "origin": {
+        "cell": {
+          "x": 0,
+          "y": 1
+        },
+        "offset": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "rev": 0
+    },
+    {
+      "id": 1,
+      "ops": [
+        {
+          "id": 1,
+          "layout": {
+            "client": {
+              "height": 224,
+              "width": 344,
+              "x": 8,
+              "y": 16
+            },
+            "gadgets": [
+              {
+                "gadget": "close",
+                "rect": {
+                  "height": 16,
+                  "width": 24,
+                  "x": 16,
+                  "y": 0
+                }
+              }
+            ],
+            "outer": {
+              "height": 256,
+              "width": 360,
+              "x": 0,
+              "y": 0
+            },
+            "resize_grip": {
+              "height": 16,
+              "width": 8,
+              "x": 352,
+              "y": 240
+            },
+            "scrollbar_horizontal": null,
+            "scrollbar_vertical": null,
+            "title_bar": {
+              "height": 16,
+              "width": 360,
+              "x": 0,
+              "y": 0
+            },
+            "title_text": {
+              "height": 16,
+              "width": 304,
+              "x": 40,
+              "y": 0
+            }
+          },
+          "op": "frame",
+          "rect": {
+            "height": 256,
+            "width": 360,
+            "x": 0,
+            "y": 0
+          },
+          "spec": {
+            "active": false,
+            "close": "normal",
+            "dragging": false,
+            "kind": "window",
+            "maximize": null,
+            "minimize": null,
+            "resize_grip": "normal",
+            "scrollbar_horizontal": false,
+            "scrollbar_vertical": false,
+            "title": "Editor — main.rs"
+          }
+        },
+        {
+          "ch": " ",
+          "id": 2,
+          "op": "fill",
+          "rect": {
+            "height": 224,
+            "width": 344,
+            "x": 8,
+            "y": 16
+          },
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "blue"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "yellow"
+            }
+          }
+        },
+        {
+          "ch": " ",
+          "id": 3,
+          "op": "fill",
+          "rect": {
+            "height": 224,
+            "width": 344,
+            "x": 8,
+            "y": 16
+          },
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "blue"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "yellow"
+            }
+          }
+        }
+      ],
+      "origin": {
+        "cell": {
+          "x": 2,
+          "y": 3
+        },
+        "offset": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "rev": 0
+    },
+    {
+      "id": 2,
+      "ops": [
+        {
+          "id": 4,
+          "layout": {
+            "client": {
+              "height": 288,
+              "width": 352,
+              "x": 8,
+              "y": 16
+            },
+            "gadgets": [
+              {
+                "gadget": "close",
+                "rect": {
+                  "height": 16,
+                  "width": 24,
+                  "x": 16,
+                  "y": 0
+                }
+              }
+            ],
+            "outer": {
+              "height": 320,
+              "width": 368,
+              "x": 0,
+              "y": 0
+            },
+            "resize_grip": {
+              "height": 16,
+              "width": 8,
+              "x": 360,
+              "y": 304
+            },
+            "scrollbar_horizontal": null,
+            "scrollbar_vertical": null,
+            "title_bar": {
+              "height": 16,
+              "width": 368,
+              "x": 0,
+              "y": 0
+            },
+            "title_text": {
+              "height": 16,
+              "width": 312,
+              "x": 40,
+              "y": 0
+            }
+          },
+          "op": "frame",
+          "rect": {
+            "height": 320,
+            "width": 368,
+            "x": 0,
+            "y": 0
+          },
+          "spec": {
+            "active": true,
+            "close": "normal",
+            "dragging": false,
+            "kind": "window",
+            "maximize": null,
+            "minimize": null,
+            "resize_grip": "normal",
+            "scrollbar_horizontal": false,
+            "scrollbar_vertical": false,
+            "title": "System monitor"
+          }
+        },
+        {
+          "ch": " ",
+          "id": 5,
+          "op": "fill",
+          "rect": {
+            "height": 288,
+            "width": 352,
+            "x": 8,
+            "y": 16
+          },
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "blue"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "yellow"
+            }
+          }
+        },
+        {
+          "ch": " ",
+          "id": 6,
+          "op": "fill",
+          "rect": {
+            "height": 112,
+            "width": 336,
+            "x": 16,
+            "y": 32
+          },
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "blue"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "yellow"
+            }
+          }
+        },
+        {
+          "id": 7,
+          "op": "chart",
+          "rect": {
+            "height": 112,
+            "width": 336,
+            "x": 16,
+            "y": 32
+          },
+          "spec": {
+            "kind": "line",
+            "series": [
+              {
+                "label": "user",
+                "palette": 0,
+                "points": [
+                  {
+                    "x": 0.0,
+                    "y": 10.0
+                  },
+                  {
+                    "x": 1.0,
+                    "y": 42.0
+                  }
+                ]
+              },
+              {
+                "label": "system",
+                "palette": 0,
+                "points": [
+                  {
+                    "x": 0.0,
+                    "y": 5.0
+                  },
+                  {
+                    "x": 1.0,
+                    "y": 18.0
+                  }
+                ]
+              }
+            ],
+            "show_axes": true,
+            "show_legend": false,
+            "spark_style": "bars",
+            "thresholds": [],
+            "title": "CPU",
+            "unit": "%",
+            "x_range": null,
+            "x_unit": "",
+            "y_range": {
+              "max": 100.0,
+              "min": 0.0
+            }
+          }
+        },
+        {
+          "ch": " ",
+          "id": 8,
+          "op": "fill",
+          "rect": {
+            "height": 16,
+            "width": 336,
+            "x": 16,
+            "y": 160
+          },
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "blue"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "yellow"
+            }
+          }
+        },
+        {
+          "id": 9,
+          "op": "gauge",
+          "rect": {
+            "height": 16,
+            "width": 336,
+            "x": 16,
+            "y": 160
+          },
+          "spec": {
+            "detail": "5.1/8 GB",
+            "label": "MEM",
+            "max": 100.0,
+            "min": 0.0,
+            "style": "bar",
+            "thresholds": [],
+            "unit": "%",
+            "value": 62.0
+          }
+        },
+        {
+          "ch": " ",
+          "id": 10,
+          "op": "fill",
+          "rect": {
+            "height": 16,
+            "width": 336,
+            "x": 16,
+            "y": 192
+          },
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "blue"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "yellow"
+            }
+          }
+        },
+        {
+          "id": 11,
+          "op": "chart",
+          "rect": {
+            "height": 16,
+            "width": 336,
+            "x": 16,
+            "y": 192
+          },
+          "spec": {
+            "kind": "sparkline",
+            "series": [
+              {
+                "label": "load",
+                "palette": 0,
+                "points": [
+                  {
+                    "x": 0.0,
+                    "y": 1.0
+                  },
+                  {
+                    "x": 1.0,
+                    "y": 3.0
+                  }
+                ]
+              }
+            ],
+            "show_axes": false,
+            "show_legend": false,
+            "spark_style": "bars",
+            "thresholds": [],
+            "title": "",
+            "unit": "",
+            "x_range": null,
+            "x_unit": "",
+            "y_range": null
+          }
+        },
+        {
+          "cell": {
+            "x": 2,
+            "y": 14
+          },
+          "id": 12,
+          "op": "link",
+          "style": {
+            "attrs": [
+              "underlined"
+            ],
+            "bg": {
+              "kind": "named",
+              "name": "blue"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "light_cyan"
+            }
+          },
+          "target": "https://example.com",
+          "text": "docs"
+        },
+        {
+          "bevel": "raised",
+          "id": 13,
+          "op": "bevel",
+          "rect": {
+            "height": 16,
+            "width": 96,
+            "x": 16,
+            "y": 256
+          }
+        },
+        {
+          "cell": {
+            "x": 5,
+            "y": 16
+          },
+          "id": 14,
+          "op": "text",
+          "style": {
+            "attrs": [
+              "bold"
+            ],
+            "bg": {
+              "kind": "named",
+              "name": "green"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "white"
+            }
+          },
+          "text": "[ OK ]"
+        },
+        {
+          "ch": " ",
+          "id": 15,
+          "op": "fill",
+          "rect": {
+            "height": 16,
+            "width": 224,
+            "x": 128,
+            "y": 256
+          },
+          "style": {
+            "bg": {
+              "kind": "named",
+              "name": "gray"
+            },
+            "fg": {
+              "kind": "named",
+              "name": "black"
+            }
+          }
+        }
+      ],
+      "origin": {
+        "cell": {
+          "x": 50,
+          "y": 4
+        },
+        "offset": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "rev": 0
+    },
+    {
+      "id": 3,
+      "ops": [],
+      "origin": {
+        "cell": {
+          "x": 0,
+          "y": 0
+        },
+        "offset": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "rev": 0
+    },
+    {
+      "id": 4,
+      "ops": [],
+      "origin": {
+        "cell": {
+          "x": 0,
+          "y": 31
+        },
+        "offset": {
+          "x": 0,
+          "y": 0
+        }
+      },
+      "rev": 0
+    }
+  ],
+  "protocol": 1,
+  "seq": 1,
+  "skin": null,
+  "type": "snapshot",
+  "wm": {
+    "controller": null,
+    "focus": 2,
+    "windows": [
+      {
+        "bounds": {
+          "height": 16,
+          "width": 45,
+          "x": 2,
+          "y": 3
+        },
+        "focused": false,
+        "id": 1,
+        "modal": false,
+        "offset": {
+          "x": 0,
+          "y": 0
+        },
+        "parent": null,
+        "state": "normal",
+        "title": "Editor — main.rs",
+        "z": 0
+      },
+      {
+        "bounds": {
+          "height": 20,
+          "width": 46,
+          "x": 50,
+          "y": 4
+        },
+        "focused": true,
+        "id": 2,
+        "modal": false,
+        "offset": {
+          "x": 0,
+          "y": 0
+        },
+        "parent": null,
+        "state": "normal",
+        "title": "System monitor",
+        "z": 1
+      }
+    ]
+  }
+}

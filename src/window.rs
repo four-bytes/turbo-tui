@@ -933,6 +933,14 @@ impl View for Window {
         self.update_bounds(bounds);
     }
 
+    fn pixel_offset(&self) -> crate::core::PixelOffset {
+        self.base.pixel_offset()
+    }
+
+    fn set_pixel_offset(&mut self, offset: crate::core::PixelOffset) {
+        self.base.set_pixel_offset(offset);
+    }
+
     fn draw(&self, canvas: &mut dyn Canvas, clip: Rect) {
         let b = self.base.bounds();
         let draw_area = b.intersection(clip);

@@ -6,7 +6,8 @@
 //! future canvases (e.g. a sub-cell graphics canvas) can expose a different
 //! [`Canvas::metric`] without changing any view code.
 
-use crate::core::{Buffer, Link, Position, Rect, Style};
+use crate::core::{Buffer, LayerOrigin, Link, Position, Rect, Style};
+use crate::view::ViewId;
 
 // ============================================================================
 // Semantic drawing types
@@ -322,6 +323,32 @@ pub trait Canvas {
 
     /// The rectangle covered by this canvas.
     fn area(&self) -> Rect;
+    /// Whether this canvas renders sub-cell layer positions exactly.
+    ///
+    /// Cell canvases snap to the cell grid (`false`); pixel and recording
+    /// canvases apply the layer offset (`true`).
+    fn supports_subcell(&self) -> bool {
+        false
+    }
+
+    /// Whether the canvas needs a complete frame instead of the dirty region.
+    ///
+    /// `CellCanvas` benefits from partial repaints, so it returns `false`.
+    /// A recording canvas returns `true`: its layers must be complete so a
+    /// client can replace them wholesale (see the Dual UI ADR).
+    fn requires_full_frame(&self) -> bool {
+        false
+    }
+
+    /// Starts a new top-level layer at `origin`.
+    ///
+    /// Only layer roots (windows, bars, overlays) call this; nested views
+    /// inherit the layer. Cell canvases ignore it, recording canvases group
+    /// their ops by `id`. See `docs/ADR-pixel-geometry.md` (slice 1).
+    fn begin_layer(&mut self, _id: ViewId, _origin: LayerOrigin) {}
+
+    /// Ends the layer started by [`Canvas::begin_layer`].
+    fn end_layer(&mut self) {}
 
     /// Draws `text` starting at `(x, y)`, clipped to `clip`.
     fn draw_text(&mut self, x: u16, y: u16, text: &str, style: Style, clip: Rect);

@@ -129,7 +129,7 @@ pub(crate) fn draw_chart<C: Canvas + ?Sized>(
             .map(|label| label.len() as u16)
             .max()
             .unwrap_or(0);
-        let gutter = (label_width + 1).max(3).min(inner.width / 3);
+        let gutter = (label_width + 2).max(3).min(inner.width / 3);
         plot = Rect::new(
             inner.x + gutter,
             inner.y,
@@ -163,7 +163,15 @@ pub(crate) fn draw_chart<C: Canvas + ?Sized>(
                 ChartKind::Bars => draw_bars(canvas, plot, spec, x_bounds, y_bounds, &pens, area),
                 ChartKind::Sparkline => {}
             }
-            draw_x_labels(canvas, plot, x_label_row, x_bounds, &pens, area);
+            draw_x_labels(
+                canvas,
+                plot,
+                x_label_row,
+                x_bounds,
+                &spec.x_unit,
+                &pens,
+                area,
+            );
         }
         _ => {
             put_centered(canvas, plot, "(no data)", pens.label, area);
@@ -240,16 +248,15 @@ fn draw_x_labels<C: Canvas + ?Sized>(
     plot: Rect,
     row: Option<u16>,
     x_bounds: (f64, f64),
+    x_unit: &str,
     pens: &Pens,
     clip: Rect,
 ) {
     let Some(row) = row else {
         return;
     };
-    let min = format_value(x_bounds.0, "");
-    let row_rect = Rect::new(plot.x, row, plot.width, 1);
-    put_clamped(canvas, plot.x, row, &min, pens.label, row_rect, clip);
-    let max = format_value(x_bounds.1, "");
+    let min = format!("{}{}", format_value(x_bounds.0, ""), x_unit);
+    let max = format!("{}{}", format_value(x_bounds.1, ""), x_unit);
     put_right(
         canvas,
         plot.x,
@@ -259,6 +266,10 @@ fn draw_x_labels<C: Canvas + ?Sized>(
         pens.label,
         clip,
     );
+    if min.len() + max.len() < usize::from(plot.width) {
+        let row_rect = Rect::new(plot.x, row, plot.width, 1);
+        put_clamped(canvas, plot.x, row, &min, pens.label, row_rect, clip);
+    }
 }
 
 fn draw_thresholds<C: Canvas + ?Sized>(
@@ -432,14 +443,53 @@ fn draw_sparkline<C: Canvas + ?Sized>(canvas: &mut C, rect: Rect, spec: &ChartSp
     let Some(y_bounds) = spec.y_bounds() else {
         return;
     };
+
+    // Reserve the top row for a title and the current value when the widget is
+    // tall enough and the spec actually carries a header.
+    let has_header = rect.height >= 2
+        && (!spec.title.is_empty() || spec.series.iter().any(|series| !series.label.is_empty()));
+    let mut plot = rect;
+    if has_header {
+        let header = Rect::new(rect.x, rect.y, rect.width, 1);
+        if !spec.title.is_empty() {
+            put_clamped(
+                canvas,
+                header.x,
+                header.y,
+                &spec.title,
+                pens.label,
+                header,
+                clip,
+            );
+        }
+        if let Some(point) = spec
+            .series
+            .iter()
+            .find(|series| !series.is_empty())
+            .and_then(|series| series.points.last())
+        {
+            let current = format_value(point.y, &spec.unit);
+            put_right(
+                canvas,
+                header.x,
+                header.y,
+                &current,
+                header.right(),
+                pens.label,
+                clip,
+            );
+        }
+        plot = Rect::new(rect.x, rect.y + 1, rect.width, rect.height - 1);
+    }
+
     let span = y_bounds.1 - y_bounds.0;
     #[allow(clippy::cast_possible_truncation)]
-    let rows = (spec.series.len() as u16).min(rect.height).max(1);
-    let width = usize::from(rect.width);
+    let rows = (spec.series.len() as u16).min(plot.height).max(1);
+    let width = usize::from(plot.width);
 
     for (index, series) in spec.series.iter().take(usize::from(rows)).enumerate() {
         #[allow(clippy::cast_possible_truncation)]
-        let row_y = rect.y + rect.height - rows + index as u16;
+        let row_y = plot.y + plot.height - rows + index as u16;
         let mut columns: Vec<Option<f64>> = vec![None; width];
         for point in &series.points {
             let col = map_column(point.x, x_bounds, width);
@@ -459,7 +509,7 @@ fn draw_sparkline<C: Canvas + ?Sized>(canvas: &mut C, rect: Rect, spec: &ChartSp
             let glyph = SPARK_LEVELS[level.clamp(1, 8)];
             let style = pens.severity(spec.severity_at(*value));
             #[allow(clippy::cast_possible_truncation)]
-            canvas.put_char(rect.x + col as u16, row_y, glyph, style, clip);
+            canvas.put_char(plot.x + col as u16, row_y, glyph, style, clip);
         }
     }
 }
@@ -498,10 +548,15 @@ fn draw_legend<C: Canvas + ?Sized>(
 
 fn gauge_text(spec: &GaugeSpec) -> String {
     let value = format_value(spec.value, &spec.unit);
-    if spec.label.is_empty() {
+    let base = if spec.label.is_empty() {
         value
     } else {
         format!("{} {value}", spec.label)
+    };
+    if spec.detail.is_empty() {
+        base
+    } else {
+        format!("{base} ({})", spec.detail)
     }
 }
 
@@ -556,28 +611,23 @@ fn draw_bar_gauge<C: Canvas + ?Sized>(
     if bar.is_empty() {
         return;
     }
-    let total_cells = u32::from(bar.width) * u32::from(bar.height);
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    let filled = (spec.fraction() * f64::from(total_cells)).round() as u32;
-    let full_rows = filled / u32::from(bar.width);
-    let remainder = filled % u32::from(bar.width);
-    #[allow(clippy::cast_possible_truncation)]
-    let full_rows = full_rows as u16;
-    #[allow(clippy::cast_possible_truncation)]
-    let remainder = remainder as u16;
-
+    let total = spec.fraction() * f64::from(bar.width) * f64::from(bar.height);
     for row in 0..bar.height {
         let y = bar.bottom().saturating_sub(1 + row);
-        let (glyph, pen) = if row < full_rows {
-            ('█', style)
-        } else if row == full_rows && remainder > 0 {
-            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let level = ((f64::from(remainder) / f64::from(bar.width)) * 8.0).round() as usize;
-            (EIGHTHS_RIGHT[level.clamp(1, 7)], style)
-        } else {
-            ('░', pens.track)
-        };
+        let before = f64::from(row) * f64::from(bar.width);
+        let in_row = (total - before).clamp(0.0, f64::from(bar.width));
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let full_cells = in_row.floor() as u16;
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        let eighth = ((in_row - f64::from(full_cells)) * 8.0).round() as usize;
         for dx in 0..bar.width {
+            let (glyph, pen) = if dx < full_cells {
+                ('█', style)
+            } else if dx == full_cells && eighth > 0 && full_cells < bar.width {
+                (EIGHTHS_RIGHT[eighth.min(7)], style)
+            } else {
+                ('░', pens.track)
+            };
             canvas.put_char(bar.x + dx, y, glyph, pen, clip);
         }
     }
@@ -700,11 +750,21 @@ fn draw_barometer<C: Canvas + ?Sized>(
         );
     }
     let value = format_value(spec.value, &spec.unit);
+    let display = if spec.detail.is_empty() {
+        value
+    } else {
+        let with_detail = format!("{value} ({})", spec.detail);
+        if with_detail.chars().count() <= usize::from(rect.width) {
+            with_detail
+        } else {
+            value
+        }
+    };
     let value_row = rect.y + rect.height.saturating_sub(2);
     put_centered(
         canvas,
         Rect::new(rect.x, value_row, rect.width, 1),
-        &value,
+        &display,
         pens.label,
         clip,
     );
@@ -870,6 +930,9 @@ fn put_centered<C: Canvas + ?Sized>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canvas::CellCanvas;
+    use crate::core::Buffer;
+    use crate::data::Point;
 
     #[test]
     fn test_braille_char_uses_dot_bits() {
@@ -920,5 +983,162 @@ mod tests {
     fn test_map_column_clamps() {
         assert_eq!(map_column(-5.0, (0.0, 10.0), 4), 0);
         assert_eq!(map_column(50.0, (0.0, 10.0), 4), 3);
+    }
+
+    #[test]
+    fn test_gauge_text_includes_detail() {
+        let spec = GaugeSpec::bar(62.0, "MEM").with_detail("5.1/8 GB");
+        assert_eq!(gauge_text(&spec), "MEM 62% (5.1/8 GB)");
+        let plain = GaugeSpec::bar(62.0, "MEM");
+        assert_eq!(gauge_text(&plain), "MEM 62%");
+    }
+
+    fn render_chart(spec: &ChartSpec, area: Rect) -> Vec<String> {
+        let mut buffer = Buffer::empty(area);
+        draw_chart(&mut CellCanvas::new(&mut buffer), area, spec, area);
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_sparkline_header_shows_title_and_current_value() {
+        let spec = ChartSpec::sparkline()
+            .with_title("CPU")
+            .with_unit("%")
+            .with_y_range(0.0, 100.0)
+            .with_series(vec![
+                Series::new("load").with_points(vec![Point::new(0.0, 10.0), Point::new(1.0, 42.0)])
+            ]);
+        let rows = render_chart(&spec, Rect::new(0, 0, 20, 2));
+        assert!(
+            rows[0].contains("CPU"),
+            "title on header row: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].contains("42%"),
+            "current value right-aligned on header row: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[1].chars().any(|c| c != ' '),
+            "spark blocks must stay on the second row: {:?}",
+            rows[1]
+        );
+    }
+
+    #[test]
+    fn test_sparkline_height_one_is_unchanged_by_header() {
+        let spec = ChartSpec::sparkline()
+            .with_title("CPU")
+            .with_unit("%")
+            .with_y_range(0.0, 10.0)
+            .with_series(vec![Series::new("load").with_points(vec![
+                Point::new(0.0, 1.0),
+                Point::new(1.0, 5.0),
+                Point::new(2.0, 2.0),
+                Point::new(3.0, 8.0),
+            ])]);
+        let rows = render_chart(&spec, Rect::new(0, 0, 12, 1));
+        assert_eq!(rows, vec!["▁   ▄  ▂   ▆"]);
+    }
+
+    #[test]
+    fn test_x_labels_include_unit() {
+        let spec = ChartSpec::line()
+            .with_x_unit(" s")
+            .with_y_range(0.0, 100.0)
+            .with_series(vec![
+                Series::new("t").with_points(vec![Point::new(0.0, 10.0), Point::new(60.0, 40.0)])
+            ]);
+        let rows = render_chart(&spec, Rect::new(0, 0, 24, 7));
+        let labels = &rows[6];
+        assert!(labels.contains("0 s"), "min x label with unit: {labels:?}");
+        assert!(labels.contains("60 s"), "max x label with unit: {labels:?}");
+    }
+
+    #[test]
+    fn test_chart_keeps_top_y_axis_label() {
+        let spec = ChartSpec::line()
+            .with_unit("%")
+            .with_y_range(0.0, 100.0)
+            .with_series(vec![
+                Series::new("t").with_points(vec![Point::new(0.0, 10.0), Point::new(60.0, 90.0)])
+            ]);
+        let rows = render_chart(&spec, Rect::new(0, 0, 40, 8));
+        assert!(
+            rows.iter().any(|row| row.contains("100%")),
+            "top y label 100% must be visible: {rows:?}"
+        );
+        assert!(
+            rows.iter()
+                .any(|row| row.contains("0%") && !row.contains("100%")),
+            "bottom y label 0% must be visible on another row: {rows:?}"
+        );
+    }
+
+    fn render_gauge_bar(spec: &GaugeSpec, area: Rect) -> Vec<String> {
+        let mut buffer = Buffer::empty(area);
+        draw_bar_gauge(
+            &mut CellCanvas::new(&mut buffer),
+            area,
+            spec,
+            &Pens::current(),
+            area,
+        );
+        (0..area.height)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_bar_gauge_fills_left_to_right_then_track() {
+        let spec = GaugeSpec::bar(50.0, "");
+        let rows = render_gauge_bar(&spec, Rect::new(0, 0, 10, 2));
+        assert_eq!(rows[1], "█████░░░░░", "50% fills half the row: {rows:?}");
+    }
+
+    #[test]
+    fn test_bar_gauge_zero_percent_is_all_track() {
+        let spec = GaugeSpec::bar(0.0, "");
+        let rows = render_gauge_bar(&spec, Rect::new(0, 0, 10, 2));
+        assert_eq!(rows[1], "░░░░░░░░░░", "0% is all track: {rows:?}");
+    }
+
+    #[test]
+    fn test_bar_gauge_multi_row_fills_bottom_up() {
+        let spec = GaugeSpec::bar(50.0, "");
+        let rows = render_gauge_bar(&spec, Rect::new(0, 0, 4, 4));
+        assert_eq!(rows[3], "████", "bottom row full: {rows:?}");
+        assert_eq!(rows[2], "██░░", "next row half: {rows:?}");
+        assert_eq!(rows[1], "░░░░", "top row empty: {rows:?}");
+    }
+
+    #[test]
+    fn test_bar_gauge_low_value_is_one_partial_cell_not_whole_row() {
+        let spec = GaugeSpec::bar(8.0, "");
+        let rows = render_gauge_bar(&spec, Rect::new(0, 0, 10, 2));
+        let row = &rows[1];
+        assert!(row.contains('░'), "rest of the row is track: {row:?}");
+        assert!(
+            row.chars()
+                .collect::<Vec<_>>()
+                .windows(2)
+                .any(|pair| pair[0] != pair[1]),
+            "8% must not paint one glyph across the whole row: {row:?}"
+        );
+        assert!(
+            row.chars().next().is_some_and(|c| c != '░' && c != '█'),
+            "first cell is a partial block: {row:?}"
+        );
     }
 }

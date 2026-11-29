@@ -34,20 +34,28 @@ pub struct Gauge {
 
 impl Gauge {
     /// Creates a horizontal bar gauge on a `0..=100` scale.
+    ///
+    /// The gauge grows with its container on the horizontal axis by default.
     #[must_use]
     pub fn new(bounds: Rect) -> Self {
+        let mut base = ViewBase::new(bounds);
+        base.set_grow_mode(GrowMode::GROW_HI_X);
         Self {
-            base: ViewBase::new(bounds),
+            base,
             spec: GaugeSpec::bar(0.0, ""),
             data_key: String::new(),
         }
     }
 
     /// Creates a semi-circular barometer gauge on a `0..=100` scale.
+    ///
+    /// The gauge grows with its container on the horizontal axis by default.
     #[must_use]
     pub fn barometer(bounds: Rect) -> Self {
+        let mut base = ViewBase::new(bounds);
+        base.set_grow_mode(GrowMode::GROW_HI_X);
         Self {
-            base: ViewBase::new(bounds),
+            base,
             spec: GaugeSpec::barometer(0.0, ""),
             data_key: String::new(),
         }
@@ -88,6 +96,13 @@ impl Gauge {
         self
     }
 
+    /// Sets a free-text detail shown in parentheses after the value (Builder Lite).
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.spec.detail = detail.into();
+        self
+    }
+
     /// Sets the scale (Builder Lite).
     #[must_use]
     pub fn with_range(mut self, min: f64, max: f64) -> Self {
@@ -100,6 +115,19 @@ impl Gauge {
     #[must_use]
     pub fn with_thresholds(mut self, thresholds: Vec<Threshold>) -> Self {
         self.spec.thresholds = thresholds;
+        self
+    }
+
+    /// Sets the grow mode used when the owning container is resized.
+    ///
+    /// A gauge defaults to [`GrowMode::GROW_HI_X`] and only grows in width;
+    /// pass an explicit mode to override. A fixed size pinned to the bottom
+    /// needs [`GrowMode::GROW_LO_Y`] together with [`GrowMode::GROW_HI_Y`]:
+    /// the low flag moves the top edge and the high flag keeps the height, so
+    /// [`GrowMode::GROW_LO_Y`] alone would shrink the gauge.
+    #[must_use]
+    pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+        self.base.set_grow_mode(mode);
         self
     }
 
@@ -140,6 +168,12 @@ impl Gauge {
         match update {
             DataUpdate::Value { key, value } if key == &self.data_key => {
                 self.set_value(*value);
+                true
+            }
+            DataUpdate::Detail { key, value, detail } if key == &self.data_key => {
+                self.set_value(*value);
+                self.spec.detail.clone_from(detail);
+                self.base.mark_dirty();
                 true
             }
             _ => false,
@@ -252,6 +286,57 @@ mod tests {
     fn test_gauge_barometer_constructor() {
         let gauge = Gauge::barometer(Rect::new(0, 0, 20, 6));
         assert_eq!(gauge.spec().style, GaugeStyle::Barometer);
+    }
+
+    #[test]
+    fn test_gauge_default_grow_mode_is_hi_x() {
+        assert_eq!(
+            Gauge::new(Rect::new(0, 0, 20, 3)).grow_mode(),
+            GrowMode::GROW_HI_X
+        );
+        assert_eq!(
+            Gauge::barometer(Rect::new(0, 0, 20, 6)).grow_mode(),
+            GrowMode::GROW_HI_X
+        );
+    }
+
+    #[test]
+    fn test_gauge_with_grow_mode_builder_overrides_default() {
+        let gauge = Gauge::new(Rect::new(0, 0, 20, 3))
+            .with_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_LO_Y);
+        assert_eq!(gauge.grow_mode(), GrowMode::GROW_HI_X | GrowMode::GROW_LO_Y);
+    }
+
+    #[test]
+    fn test_gauge_detail_update_applies_value_and_detail() {
+        let mut gauge = Gauge::new(Rect::new(1, 2, 20, 3)).with_data_key("mem");
+        gauge.take_dirty_rect();
+
+        let mut update = Event::data(DataUpdate::value_detail("mem", 62.0, "5.1/8 GB"));
+        gauge.handle_event(&mut update);
+
+        assert!(update.handled);
+        assert_eq!(gauge.value(), 62.0);
+        assert_eq!(gauge.spec().detail, "5.1/8 GB");
+        assert_eq!(gauge.take_dirty_rect(), Some(Rect::new(1, 2, 20, 3)));
+    }
+
+    #[test]
+    fn test_gauge_detail_update_ignores_foreign_key() {
+        let mut gauge = Gauge::new(Rect::new(0, 0, 20, 3)).with_data_key("mem");
+        gauge.take_dirty_rect();
+        let mut update = Event::data(DataUpdate::value_detail("cpu", 42.0, "1/4"));
+        gauge.handle_event(&mut update);
+        assert!(!update.handled);
+        assert_eq!(gauge.value(), 0.0);
+        assert!(gauge.spec().detail.is_empty());
+        assert_eq!(gauge.take_dirty_rect(), None);
+    }
+
+    #[test]
+    fn test_gauge_with_detail_builder() {
+        let gauge = Gauge::new(Rect::new(0, 0, 20, 3)).with_detail("5.1/8 GB");
+        assert_eq!(gauge.spec().detail, "5.1/8 GB");
     }
 
     #[test]

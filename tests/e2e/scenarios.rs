@@ -1592,3 +1592,155 @@ fn scenario_12_system_monitor_updates_live() {
 
     println!("scenario 12: System monitor updated live from /proc");
 }
+
+// ---------------------------------------------------------------------------
+// 13 — resizing the System monitor widens the CPU chart (#44)
+// ---------------------------------------------------------------------------
+
+/// Returns `(widest_count, last_x)` for the interior row of `outer` that holds
+/// the most horizontal rule cells (`─` axis or `·` threshold line).
+fn widest_rule_span(grid: &Grid, outer: Rect80) -> (usize, usize) {
+    widest_rule_span_in_rows(grid, outer, outer.y + 1, outer.bottom())
+}
+
+/// Returns `(widest_count, last_x)` for the interior row of `outer`, restricted
+/// to the half-open row range `y_start..y_end`, that holds the most horizontal
+/// rule cells (`─` axis or `·` threshold line).
+fn widest_rule_span_in_rows(
+    grid: &Grid,
+    outer: Rect80,
+    y_start: u16,
+    y_end: u16,
+) -> (usize, usize) {
+    let mut best = (0_usize, 0_usize);
+    let start = y_start.max(outer.y + 1);
+    let end = y_end.min(outer.bottom());
+    for y in start..end {
+        let mut count = 0_usize;
+        let mut last_x = 0_usize;
+        for x in (outer.x + 1)..outer.right() {
+            if grid
+                .cell(x, y)
+                .is_some_and(|cell| matches!(cell.symbol.as_str(), "─" | "·"))
+            {
+                count += 1;
+                last_x = usize::from(x);
+            }
+        }
+        if count > best.0 {
+            best = (count, last_x);
+        }
+    }
+    best
+}
+
+#[test]
+#[ignore = "opt-in: TURBO_TUI_E2E=1 cargo test --test e2e -- --ignored"]
+fn scenario_13_system_monitor_resize_widens_chart() {
+    let Some(harness) = Harness::start_with_monitor() else {
+        return;
+    };
+
+    assert!(
+        harness.wait_for_text("System monitor", REACTION_TIMEOUT),
+        "System monitor window did not render"
+    );
+    assert!(
+        harness.wait_for_text("CPU history (60 s)", REACTION_TIMEOUT),
+        "CPU chart title did not render"
+    );
+    assert!(
+        harness.wait_for_text("MEM history (60 s)", REACTION_TIMEOUT),
+        "MEM sparkline title did not render"
+    );
+
+    let grid = harness.capture();
+    let before = grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found");
+    let (before_count, before_last_x) = widest_rule_span(&grid, before);
+    assert!(
+        before_count >= 20,
+        "chart is not drawn with horizontal axes/threshold rules before the resize: \
+         ({before_count}, {before_last_x})"
+    );
+
+    // Grow 12 columns to the right via the bottom-right resize grip, exactly
+    // like scenario 8.
+    harness.drag(
+        (before.right(), before.bottom()),
+        (before.right() + 12, before.bottom()),
+        4,
+    );
+    std::thread::sleep(Duration::from_millis(250));
+
+    let grid = harness.capture();
+    let after = grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found after resize");
+    assert!(
+        after.width >= before.width + 10,
+        "window did not widen: before {before:?}, after {after:?}"
+    );
+
+    let (after_count, after_last_x) = widest_rule_span(&grid, after);
+    assert!(
+        after_count >= before_count + 8 && after_last_x >= before_last_x + 8,
+        "resizing must widen the chart: before ({before_count}, {before_last_x}), \
+         after ({after_count}, {after_last_x})"
+    );
+
+    // Vertical phase: a fixed-height view anchored to the bottom must grow on
+    // both Y axes. With only LO_Y the sparkline would collapse to height 0 and
+    // vanish from the capture.
+    let before_spark = grid
+        .find_text("MEM history (60 s)")
+        .expect("sparkline header before resize");
+
+    harness.drag(
+        (after.right(), after.bottom()),
+        (after.right(), after.bottom() + 6),
+        4,
+    );
+    std::thread::sleep(Duration::from_millis(250));
+
+    let grid = harness.capture();
+    let taller = grid
+        .window_rect("System monitor")
+        .expect("System monitor frame not found after vertical resize");
+    assert!(
+        taller.height >= after.height + 5,
+        "window did not grow taller: before {after:?}, after {taller:?}"
+    );
+
+    let after_spark = grid
+        .find_text("MEM history (60 s)")
+        .expect("sparkline header vanished after a vertical resize");
+    assert!(
+        after_spark.1 > before_spark.1,
+        "sparkline header did not move down with the bottom edge: \
+         before {before_spark:?}, after {after_spark:?}"
+    );
+
+    let (above_count, above_last_x) =
+        widest_rule_span_in_rows(&grid, taller, taller.y + 1, after_spark.1);
+    assert!(
+        above_count >= 20,
+        "chart was overdrawn by the sparkline after a vertical resize: widest rule row \
+         above the sparkline has only {above_count} cells ({above_last_x})"
+    );
+
+    assert!(
+        after_spark.1 + 1 < taller.bottom(),
+        "sparkline is no longer pinned to the bottom: header row {}, window bottom {}",
+        after_spark.1,
+        taller.bottom()
+    );
+
+    println!(
+        "scenario 13: chart rules widened from ({before_count}, {before_last_x}) to \
+         ({after_count}, {after_last_x}); window {before:?} -> {after:?}; \
+         height {} -> {}; sparkline row {} -> {}",
+        after.height, taller.height, before_spark.1, after_spark.1
+    );
+}

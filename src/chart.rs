@@ -25,8 +25,10 @@ impl ChartCore {
             ChartKind::Bars => ChartSpec::bars(),
             ChartKind::Sparkline => ChartSpec::sparkline(),
         };
+        let mut base = ViewBase::new(bounds);
+        base.set_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y);
         Self {
-            base: ViewBase::new(bounds),
+            base,
             spec,
             data_key: String::new(),
         }
@@ -79,7 +81,7 @@ impl ChartCore {
                 series.points.clone_from(points);
                 true
             }
-            DataUpdate::Value { .. } => false,
+            DataUpdate::Value { .. } | DataUpdate::Detail { .. } => false,
         };
         if applied {
             self.base.mark_dirty();
@@ -170,6 +172,9 @@ macro_rules! define_chart_widget {
         #[doc = "Feed live data with [`Event::data`](crate::view::Event::data): a"]
         #[doc = "[`DataUpdate`](crate::data::DataUpdate) addressed to this widget's data key"]
         #[doc = "updates the series and marks only this view dirty."]
+        #[doc = ""]
+        #[doc = "By default the widget grows with its container on both axes, so it"]
+        #[doc = "fills the available space when the window is resized."]
         pub struct $name {
             core: $crate::chart::ChartCore,
         }
@@ -204,6 +209,20 @@ macro_rules! define_chart_widget {
                 self
             }
 
+            /// Sets the unit appended to the x-axis min/max labels (Builder Lite).
+            #[must_use]
+            pub fn with_x_unit(mut self, unit: impl Into<String>) -> Self {
+                self.core.spec_mut().x_unit = unit.into();
+                self
+            }
+
+            /// Sets an explicit x range (Builder Lite).
+            #[must_use]
+            pub fn with_x_range(mut self, min: f64, max: f64) -> Self {
+                self.core.spec_mut().x_range = Some((min, max));
+                self
+            }
+
             /// Sets a title row above the plot (Builder Lite).
             #[must_use]
             pub fn with_title(mut self, title: impl Into<String>) -> Self {
@@ -215,6 +234,21 @@ macro_rules! define_chart_widget {
             #[must_use]
             pub fn with_y_range(mut self, min: f64, max: f64) -> Self {
                 self.core.spec_mut().y_range = Some((min, max));
+                self
+            }
+
+            /// Sets the grow mode used when the owning container is resized.
+            ///
+            /// Charts default to [`GrowMode::GROW_HI_X`]`|`[`GrowMode::GROW_HI_Y`]
+            /// and fill the available space; pass an explicit mode to override.
+            /// For a fixed size pinned to the bottom combine
+            /// [`GrowMode::GROW_LO_Y`] with [`GrowMode::GROW_HI_Y`]
+            /// ([`GrowMode::GROW_HI_X`]`|`[`GrowMode::GROW_LO_Y`]`|`[`GrowMode::GROW_HI_Y`]):
+            /// the low flag moves the top edge, the high flag keeps the height,
+            /// so the view follows the container's bottom edge.
+            #[must_use]
+            pub fn with_grow_mode(mut self, mode: GrowMode) -> Self {
+                self.core.set_grow_mode(mode);
                 self
             }
 

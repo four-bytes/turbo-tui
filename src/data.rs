@@ -147,6 +147,8 @@ pub struct ChartSpec {
     pub y_range: Option<(f64, f64)>,
     /// Unit appended to axis labels (for example `%`).
     pub unit: String,
+    /// Unit appended to the x-axis min/max labels (for example `" s"`).
+    pub x_unit: String,
     /// Optional title above the plot.
     pub title: String,
     /// Whether axis lines and labels are drawn.
@@ -200,10 +202,29 @@ impl ChartSpec {
         self
     }
 
+    /// Sets the unit appended to the x-axis min/max labels (Builder Lite).
+    ///
+    /// For example `" s"` turns `0` / `60` into `0 s` / `60 s`.
+    #[must_use]
+    pub fn with_x_unit(mut self, unit: impl Into<String>) -> Self {
+        self.x_unit = unit.into();
+        self
+    }
+
     /// Sets the title (Builder Lite).
     #[must_use]
     pub fn with_title(mut self, title: impl Into<String>) -> Self {
         self.title = title.into();
+        self
+    }
+
+    /// Sets an explicit x range (Builder Lite).
+    ///
+    /// Overrides the sample extent, so a rolling window keeps a fixed width
+    /// even while samples come and go.
+    #[must_use]
+    pub fn with_x_range(mut self, min: f64, max: f64) -> Self {
+        self.x_range = Some((min, max));
         self
     }
 
@@ -289,6 +310,8 @@ pub struct GaugeSpec {
     pub label: String,
     /// Unit appended to the value (for example `%`).
     pub unit: String,
+    /// Free-text detail shown in parentheses after the value (for example `5.1/8 GB`).
+    pub detail: String,
     /// Drawing style.
     pub style: GaugeStyle,
     /// Thresholds for warning/critical colouring.
@@ -303,6 +326,7 @@ impl Default for GaugeSpec {
             max: 100.0,
             label: String::new(),
             unit: String::new(),
+            detail: String::new(),
             style: GaugeStyle::Bar,
             thresholds: Vec::new(),
         }
@@ -342,6 +366,15 @@ impl GaugeSpec {
     #[must_use]
     pub fn with_unit(mut self, unit: impl Into<String>) -> Self {
         self.unit = unit.into();
+        self
+    }
+
+    /// Sets a free-text detail shown in parentheses after the value (Builder Lite).
+    ///
+    /// For example `"5.1/8 GB"` renders as `MEM 62% (5.1/8 GB)`.
+    #[must_use]
+    pub fn with_detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = detail.into();
         self
     }
 
@@ -403,6 +436,15 @@ pub enum DataUpdate {
         /// New value in data units.
         value: f64,
     },
+    /// Set a gauge value plus a human-readable detail.
+    Detail {
+        /// Widget data key.
+        key: String,
+        /// New value in data units.
+        value: f64,
+        /// Detail shown in parentheses after the value.
+        detail: String,
+    },
 }
 
 impl DataUpdate {
@@ -435,11 +477,24 @@ impl DataUpdate {
         }
     }
 
+    /// Creates a gauge update that sets the value and its human-readable detail.
+    #[must_use]
+    pub fn value_detail(key: impl Into<String>, value: f64, detail: impl Into<String>) -> Self {
+        Self::Detail {
+            key: key.into(),
+            value,
+            detail: detail.into(),
+        }
+    }
+
     /// The widget key this update is addressed to.
     #[must_use]
     pub fn key(&self) -> &str {
         match self {
-            Self::Sample { key, .. } | Self::Series { key, .. } | Self::Value { key, .. } => key,
+            Self::Sample { key, .. }
+            | Self::Series { key, .. }
+            | Self::Value { key, .. }
+            | Self::Detail { key, .. } => key,
         }
     }
 
@@ -448,7 +503,7 @@ impl DataUpdate {
     pub fn label(&self) -> Option<&str> {
         match self {
             Self::Sample { label, .. } | Self::Series { label, .. } => Some(label),
-            Self::Value { .. } => None,
+            Self::Value { .. } | Self::Detail { .. } => None,
         }
     }
 }
@@ -540,6 +595,16 @@ mod tests {
         assert_eq!(ChartSpec::bars().kind, ChartKind::Bars);
         assert_eq!(ChartSpec::sparkline().kind, ChartKind::Sparkline);
         assert!(!ChartSpec::sparkline().show_axes);
+    }
+
+    #[test]
+    fn test_chart_spec_with_x_range_overrides_sample_extent() {
+        let spec = ChartSpec::line()
+            .with_series(vec![
+                Series::new("a").with_points(vec![Point::new(3.0, 1.0), Point::new(7.0, 2.0)])
+            ])
+            .with_x_range(0.0, 60.0);
+        assert_eq!(spec.x_bounds(), Some((0.0, 60.0)));
     }
 
     #[test]
@@ -635,5 +700,40 @@ mod tests {
         assert_eq!(format_value(3.25, ""), "3.25");
         assert_eq!(format_value(1234.0, "%"), "1234%");
         assert_eq!(format_value(100.0, "%"), "100%");
+    }
+
+    #[test]
+    fn test_chart_spec_x_unit_builder_persists() {
+        let spec = ChartSpec::line().with_x_unit(" s");
+        assert_eq!(spec.x_unit, " s");
+        assert_eq!(ChartSpec::default().x_unit, "");
+    }
+
+    #[test]
+    fn test_chart_spec_x_unit_does_not_change_format_value() {
+        let spec = ChartSpec::line().with_x_unit(" s");
+        assert_eq!(format_value(60.0, &spec.unit), "60");
+    }
+
+    #[test]
+    fn test_gauge_spec_detail_builder_persists() {
+        let spec = GaugeSpec::bar(62.0, "MEM").with_detail("5.1/8 GB");
+        assert_eq!(spec.detail, "5.1/8 GB");
+        assert_eq!(GaugeSpec::default().detail, "");
+    }
+
+    #[test]
+    fn test_data_update_value_detail_key_and_label() {
+        let update = DataUpdate::value_detail("monitor", 62.0, "5.1/8 GB");
+        assert_eq!(update.key(), "monitor");
+        assert_eq!(update.label(), None);
+        assert_eq!(
+            update,
+            DataUpdate::Detail {
+                key: "monitor".to_owned(),
+                value: 62.0,
+                detail: "5.1/8 GB".to_owned(),
+            }
+        );
     }
 }

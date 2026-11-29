@@ -63,6 +63,32 @@ mod tests {
     }
 
     #[test]
+    fn test_line_chart_default_grow_mode_fills_container() {
+        let chart = LineChart::new(Rect::new(0, 0, 20, 8));
+        assert_eq!(chart.grow_mode(), GrowMode::GROW_HI_X | GrowMode::GROW_HI_Y);
+    }
+
+    #[test]
+    fn test_line_chart_explicit_grow_mode_overrides_default() {
+        let mut chart = LineChart::new(Rect::new(0, 0, 20, 8));
+        chart.set_grow_mode(GrowMode::NONE);
+        assert_eq!(chart.grow_mode(), GrowMode::NONE);
+    }
+
+    #[test]
+    fn test_line_chart_with_grow_mode_builder_overrides_default() {
+        let chart = LineChart::new(Rect::new(0, 0, 20, 8))
+            .with_grow_mode(GrowMode::GROW_HI_X | GrowMode::GROW_LO_Y);
+        assert_eq!(chart.grow_mode(), GrowMode::GROW_HI_X | GrowMode::GROW_LO_Y);
+    }
+
+    #[test]
+    fn test_line_chart_with_x_unit_reaches_spec() {
+        let chart = LineChart::new(Rect::new(0, 0, 20, 8)).with_x_unit(" s");
+        assert_eq!(chart.spec().x_unit, " s");
+    }
+
+    #[test]
     fn test_line_chart_builder_sets_spec() {
         let chart = LineChart::new(Rect::new(0, 0, 20, 8))
             .with_data_key("cpu")
@@ -162,12 +188,12 @@ mod tests {
             rows,
             vec![
                 "CPU                     ",
-                "100%│                 ⣀⠔",
-                "    │···············⡠⠊··",
-                "    │  ⢀⡠⠔⠊⠉⠑⠒⠢⠤⢄⣀⠔⠉    ",
-                " 0% │⠔⠊⠁                ",
-                "    └───────────────────",
-                "     0                3 ",
+                "100% │                ⣀⠔",
+                "     │··············⡠⠊··",
+                "     │  ⢀⡠⠔⠊⠉⠒⠒⠤⠤⣀⠔⠉    ",
+                "  0% │⠔⠊⠁               ",
+                "     └──────────────────",
+                "      0               3 ",
             ]
         );
     }

@@ -26,6 +26,17 @@
 - `GadgetState` is now exactly `Normal`/`Hover`/`Pressed`, aligned 1:1 with `foursix-look`; window focus and drag moved onto `FrameSpec.active`/`FrameSpec.dragging` and the cell look folds them back into the inactive and drag-time pens. `FrameSpec` gained `scrollbars: FrameScrollbars`. Cell output stays byte-identical and no dependency on the private look crate was added (Issue #51)
 
 ### Fixed
+- Chart bounds on resize (#93): `Container::set_bounds` now applies a child's per-edge `GrowMode` to a
+  stored layout anchor (the child rectangle plus the container size it was laid out at) instead of
+  incrementally to the current rectangle. Squeezing a container below a child's extent (tile/cascade,
+  minimize/restore, a programmatic resize) clamped that child to zero, and the next grow added the full
+  delta again, so the child ended up larger than its container: a `LineChart`/`BarChart`/`Sparkline` in
+  the demo's System monitor laid out for a window bigger than the visible interior and its content was
+  cut off at the frame edge. Shrink/grow cycles now restore every child's slot exactly, and a chart
+  moved from outside the layout becomes the new anchor. New `tests/chart_bounds.rs` sweeps chart bounds
+  from 0×0 to 90×1 and asserts nothing is drawn outside them, plus a window squeeze/regrow regression;
+  container unit tests cover the clamped-regrow, both-axes, bottom-pinned and external-resize cases
+  (Issue #93)
 - Web UI rendering (#92): the recording surface is the full screen instead of the desktop area, so the
   menu bar and status bar contribute layers and the announced desktop size includes their rows (the old
   surface ended above the status row, so `Application::draw`'s full-frame clip dropped both bars and the

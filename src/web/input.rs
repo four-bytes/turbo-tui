@@ -1,16 +1,18 @@
 //! Maps normalized client input onto turbo-tui events.
 //!
 //! Pointer positions arrive as session coordinates (`cell + offset`). The
-//! server converts them to surface cells with the #36 snap rule (round half
-//! up) before handing them to the cell-based event vocabulary. Keys map to the
-//! existing crossterm [`KeyEvent`] shape; a paste becomes character key events
-//! because `EventKind` has no paste variant (ADR addendum, #42).
+//! containing cell is used directly for the cell-based event vocabulary; the
+//! sub-cell offset is carried in the protocol for future sub-cell consumers.
+//! Keys map to the existing crossterm [`KeyEvent`] shape; a paste becomes
+//! character key events because `EventKind` has no paste variant (ADR
+//! addendum, #42).
 
 use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
 
+use crate::core::Position;
 use crate::view::Event;
 use crate::web::protocol::{BaseMetric, ClientInputEvent, KeyCodeWire, Pointer, PointerButton};
 
@@ -37,7 +39,12 @@ fn modifiers(names: &[String]) -> KeyModifiers {
 }
 
 fn mouse(pointer: Pointer, kind: MouseEventKind, metric: BaseMetric, mods: &[String]) -> Event {
-    let cell = pointer.snapped_cell(metric);
+    // The browser reports the cell the pointer is inside plus the sub-cell
+    // offset. Snapping the offset to the nearest cell moved clicks in the
+    // right/bottom half of a cell one cell further, so hit targets drifted
+    // from what is drawn. The reported cell is the hit cell.
+    let _ = metric;
+    let cell = Position::new(pointer.cell.x, pointer.cell.y);
     Event::mouse(MouseEvent {
         kind,
         column: cell.x,
@@ -253,7 +260,7 @@ mod tests {
     }
 
     #[test]
-    fn test_pointer_snaps_sub_cell_offset() {
+    fn test_pointer_uses_reported_cell() {
         let events = map_event(
             &ClientInputEvent::PointerUp {
                 interaction: "c-1".to_owned(),
@@ -267,8 +274,8 @@ mod tests {
             metric(),
         );
         let mouse = mouse_of(&events[0]);
-        // 7 >= 8/2 -> +1 col; 9 >= 16/2 -> +1 row.
-        assert_eq!((mouse.column, mouse.row), (4, 5));
+        // The reported cell is the hit cell; the offset does not move it.
+        assert_eq!((mouse.column, mouse.row), (3, 4));
     }
 
     #[test]

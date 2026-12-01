@@ -86,12 +86,18 @@ const fn fnv1a_64_seeded(seed: u64, bytes: &[u8]) -> u64 {
 }
 
 /// Content hash of the two content-addressed assets (JS + CSS).
+///
+/// Combined with the crate version in [`asset_version`] so the asset URL is
+/// `?v=<crate version>-<content hash>`.
 const ASSET_HASH: u64 = fnv1a_64_seeded(fnv1a_64(CLIENT_JS), STYLE_CSS);
 
-/// The 16-hex asset version, computed once on first use.
+/// The asset version, `<crate version>-<16-hex content hash>`, computed once.
+///
+/// The URL is `?v=<crate version>-<content hash>`, so every rebuild of the
+/// embedded client invalidates caches even across crate versions.
 fn asset_version() -> &'static str {
     static VERSION: OnceLock<String> = OnceLock::new();
-    VERSION.get_or_init(|| format!("{ASSET_HASH:016x}"))
+    VERSION.get_or_init(|| format!("{}-{ASSET_HASH:016x}", env!("CARGO_PKG_VERSION")))
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

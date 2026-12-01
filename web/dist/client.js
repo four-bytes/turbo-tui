@@ -71,6 +71,7 @@
     "#ffffff",
     "#aaaaaa",
   ];
+  const DEFAULT_SERIES_COLORS = SERIES_COLORS.slice();
 
   const NAMED_KEY_CODES = {
     Enter: "enter",
@@ -150,6 +151,8 @@
       textBg: "#000000",
       frameActiveBg: "#0000aa",
       frameInactiveBg: "#555555",
+      frameActiveFg: "#ffffff",
+      frameInactiveFg: "#aaaaaa",
       titleActiveFg: "#ffffff",
       titleActiveBg: "#0000aa",
       titleInactiveFg: "#aaaaaa",
@@ -162,6 +165,10 @@
       gadgetHoverBg: "#ffffff",
       gadgetPressedFg: "#ffffff",
       gadgetPressedBg: "#000000",
+      gadgetClose: "[■]",
+      gadgetZoom: "□",
+      gadgetDepth: "_",
+      gadgetSize: "◢",
       scrollTrack: "#3a3a3a",
       scrollArrow: "#cccccc",
       scrollArrowInactive: "#888888",
@@ -239,6 +246,8 @@
     clientSeq: 0,
     interaction: null,
     linkHits: [],
+    titleRuns: [],
+    paintErrors: [],
     keyFocused: true,
     rtt: null,
     bytes: 0,
@@ -254,18 +263,27 @@
   const timing = { connectingFrom: 0 };
   let timingLogged = false;
 
+  // Everything below is measured in **device pixels** (canvas backing store),
+  // never in CSS pixels: cell edges are integers there, which is the only way
+  // two adjacent cells can never leave an anti-aliased seam between them.
   const layout = {
     cssW: 1,
     cssH: 1,
+    // CSS -> device factors (the canvas backing store may round the size).
     sx: 1,
     sy: 1,
     dpr: 1,
+    // Representative base-pixel -> device-pixel factor (min of the two axes).
     k: 1,
+    scaleX: 1,
+    scaleY: 1,
     cellW: 8,
     cellH: 16,
     originX: 0,
     originY: 0,
     fontPx: 13,
+    bw: 1,
+    bh: 1,
   };
 
   const encoder = new TextEncoder();
@@ -394,6 +412,9 @@
       theme.frameActiveBg = bgOf(win.frame_active) ?? theme.frameActiveBg;
       theme.frameInactiveBg = bgOf(win.frame_inactive) ??
         theme.frameInactiveBg;
+      theme.frameActiveFg = fgOf(win.frame_active) ?? theme.frameActiveFg;
+      theme.frameInactiveFg = fgOf(win.frame_inactive) ??
+        theme.frameInactiveFg;
       theme.titleActiveFg = fgOf(win.title_active) ?? theme.titleActiveFg;
       theme.titleActiveBg = bgOf(win.title_active) ?? theme.titleActiveBg;
       theme.titleInactiveFg = fgOf(win.title_inactive) ??
@@ -409,6 +430,35 @@
         theme.gadgetInactiveFg;
       theme.gadgetHoverFg = fgOf(win.close_button_hover) ?? theme.gadgetHoverFg;
       theme.gadgetHoverBg = bgOf(win.close_button_hover) ?? theme.gadgetHoverBg;
+      if (typeof win.close_button_text === "string") {
+        theme.gadgetClose = win.close_button_text;
+      }
+      if (typeof win.minimize_button_text === "string") {
+        theme.gadgetDepth = win.minimize_button_text;
+      }
+      if (typeof win.maximize_button_text === "string") {
+        theme.gadgetZoom = win.maximize_button_text;
+      }
+      if (typeof win.resize_grip_char === "string") {
+        theme.gadgetSize = win.resize_grip_char;
+      }
+      // Charts are data ops, not rasterised cells, so their background is the
+      // window interior they sit on.
+      theme.chartBg = bgOf(win.interior) ?? theme.chartBg;
+    }
+
+    const chart = skin.chart;
+    if (chart && typeof chart === "object") {
+      theme.chartGrid = fgOf(chart.grid) ?? theme.chartGrid;
+      theme.chartLabel = fgOf(chart.label) ?? theme.chartLabel;
+      const series = Array.isArray(chart.series)
+        ? chart.series.map((style) => fgOf(style)).filter(Boolean)
+        : [];
+      SERIES_COLORS.splice(
+        0,
+        SERIES_COLORS.length,
+        ...(series.length > 0 ? series : DEFAULT_SERIES_COLORS),
+      );
     }
 
     const scroll = skin.scrollbar;
@@ -483,7 +533,10 @@
     layout.cssW = cssW;
     layout.cssH = cssH;
     layout.dpr = dpr;
-    // Device size is dpr-scaled; the scale factors also absorb rounding.
+    layout.bw = bw;
+    layout.bh = bh;
+    // The backing store may be rounded; these factors are what the pointer
+    // mapping uses so a click is measured on the same grid as the paint.
     layout.sx = bw / cssW;
     layout.sy = bh / cssH;
 
@@ -503,6 +556,8 @@
       !state.hasSession || state.desktop.cols <= 0 || state.desktop.rows <= 0
     ) {
       layout.k = 1;
+      layout.scaleX = 1;
+      layout.scaleY = 1;
       layout.cellW = state.base.width;
       layout.cellH = state.base.height;
       layout.originX = 0;
@@ -513,16 +568,21 @@
     const bm = state.base;
     const cols = state.desktop.cols;
     const rows = state.desktop.rows;
-    // Letterbox the desktop inside the viewport.
+    // Letterbox the desktop inside the viewport, measured in device pixels.
     const fit = Math.min(
-      layout.cssW / (cols * bm.width),
-      layout.cssH / (rows * bm.height),
+      layout.bw / (cols * bm.width),
+      layout.bh / (rows * bm.height),
     );
-    layout.k = Math.max(0.001, fit);
-    layout.cellW = bm.width * layout.k;
-    layout.cellH = bm.height * layout.k;
-    layout.originX = (layout.cssW - cols * layout.cellW) / 2;
-    layout.originY = (layout.cssH - rows * layout.cellH) / 2;
+    // Integer cell metrics are the seam guarantee: every cell edge is a whole
+    // device pixel, so two cells painted next to each other cannot leave a
+    // gap, and text can be snapped to the same grid.
+    layout.cellW = Math.max(1, Math.floor(bm.width * fit));
+    layout.cellH = Math.max(1, Math.floor(bm.height * fit));
+    layout.originX = Math.floor((layout.bw - cols * layout.cellW) / 2);
+    layout.originY = Math.floor((layout.bh - rows * layout.cellH) / 2);
+    layout.scaleX = layout.cellW / bm.width;
+    layout.scaleY = layout.cellH / bm.height;
+    layout.k = Math.max(0.001, Math.min(layout.scaleX, layout.scaleY));
     layout.fontPx = Math.max(2, Math.round(layout.cellH * 0.82));
   }
 
@@ -530,14 +590,13 @@
     if (state.desktop.cols <= 0 || state.desktop.rows <= 0) {
       return { cols: 0, rows: 0 };
     }
-    const bm = state.base;
     const cols = clampInt(
-      Math.floor(layout.cssW / Math.max(1, bm.width * layout.k)),
+      Math.floor(layout.bw / Math.max(1, layout.cellW)),
       1,
       state.desktop.cols,
     );
     const rows = clampInt(
-      Math.floor(layout.cssH / Math.max(1, bm.height * layout.k)),
+      Math.floor(layout.bh / Math.max(1, layout.cellH)),
       1,
       state.desktop.rows,
     );
@@ -549,13 +608,15 @@
     return `${v.cols}x${v.rows}`;
   }
 
-  // ── Geometry: session base pixels -> CSS pixels ─────────────────────────
+  // ── Geometry: session base pixels -> device pixels ──────────────────────
+  // Despite the historical names, both helpers return canvas backing-store
+  // pixels (no CSS transform is applied when painting).
   function cssX(basePx) {
-    return layout.originX + basePx * layout.k;
+    return layout.originX + basePx * layout.scaleX;
   }
 
   function cssY(basePx) {
-    return layout.originY + basePx * layout.k;
+    return layout.originY + basePx * layout.scaleY;
   }
 
   function layerBase(layer) {
@@ -636,56 +697,324 @@
   }
 
   // ── Ops ─────────────────────────────────────────────────────────────────
-  function drawOp(c, op, base) {
-    // A geometric op may carry the server-side clip rectangle. Painting past
-    // it is what made partly off-area windows (and their charts) bleed into
-    // neighbouring layers, so every op is clipped before it draws anything.
-    let clipped = false;
-    if (op.clip) {
-      const clip = rectFromBase(base, op.clip);
-      if (clip.w <= 0 || clip.h <= 0) return;
+  // ── Cell-aligned glyph geometry ─────────────────────────────────────────
+  // Block and box-drawing characters must cover their whole cell: a font's
+  // ink box is smaller than the cell and its advance width is not the cell
+  // width, so drawing them with fillText leaves a visible seam between two
+  // adjacent cells. These are painted as rectangles snapped to the same
+  // integer grid the cells use.
+  const BOX_SEGMENTS = {
+    "─": [1, 1, 0, 0],
+    "━": [2, 2, 0, 0],
+    "│": [0, 0, 1, 1],
+    "┃": [0, 0, 2, 2],
+    "┄": [1, 1, 0, 0],
+    "┅": [2, 2, 0, 0],
+    "┆": [0, 0, 1, 1],
+    "┇": [0, 0, 2, 2],
+    "┈": [1, 1, 0, 0],
+    "┉": [2, 2, 0, 0],
+    "┊": [0, 0, 1, 1],
+    "┋": [0, 0, 2, 2],
+    "┌": [0, 1, 0, 1],
+    "┍": [0, 1, 0, 2],
+    "┎": [0, 2, 0, 1],
+    "┏": [0, 2, 0, 2],
+    "┐": [1, 0, 0, 1],
+    "┑": [1, 0, 0, 2],
+    "┒": [2, 0, 0, 1],
+    "┓": [2, 0, 0, 2],
+    "└": [0, 1, 1, 0],
+    "┕": [0, 1, 2, 0],
+    "┖": [0, 2, 1, 0],
+    "┗": [0, 2, 2, 0],
+    "┘": [1, 0, 1, 0],
+    "┙": [1, 0, 2, 0],
+    "┚": [2, 0, 1, 0],
+    "┛": [2, 0, 2, 0],
+    "├": [0, 1, 1, 1],
+    "┝": [0, 2, 1, 1],
+    "┞": [0, 1, 2, 1],
+    "┟": [0, 1, 1, 2],
+    "┠": [0, 1, 2, 2],
+    "┡": [0, 2, 1, 2],
+    "┢": [0, 2, 2, 1],
+    "┣": [0, 2, 2, 2],
+    "┤": [1, 0, 1, 1],
+    "┥": [2, 0, 1, 1],
+    "┦": [1, 0, 2, 1],
+    "┧": [1, 0, 1, 2],
+    "┨": [1, 0, 2, 2],
+    "┩": [2, 0, 1, 2],
+    "┪": [2, 0, 2, 1],
+    "┫": [2, 0, 2, 2],
+    "┬": [1, 1, 0, 1],
+    "┭": [2, 1, 0, 1],
+    "┮": [1, 2, 0, 1],
+    "┯": [1, 1, 0, 2],
+    "┰": [2, 2, 0, 1],
+    "┱": [2, 1, 0, 2],
+    "┲": [1, 2, 0, 2],
+    "┳": [2, 2, 0, 2],
+    "┴": [1, 1, 1, 0],
+    "┵": [2, 1, 1, 0],
+    "┶": [1, 2, 1, 0],
+    "┷": [1, 1, 2, 0],
+    "┸": [2, 2, 1, 0],
+    "┹": [2, 1, 2, 0],
+    "┺": [1, 2, 2, 0],
+    "┻": [2, 2, 2, 0],
+    "┼": [1, 1, 1, 1],
+    "┽": [2, 1, 1, 1],
+    "┾": [1, 2, 1, 1],
+    "┿": [1, 1, 2, 1],
+    "╀": [1, 1, 1, 2],
+    "╁": [2, 2, 1, 1],
+    "╂": [1, 1, 2, 2],
+    "╃": [2, 1, 1, 2],
+    "╄": [1, 2, 1, 2],
+    "╅": [2, 1, 2, 1],
+    "╆": [1, 2, 2, 1],
+    "╇": [2, 2, 1, 2],
+    "╈": [2, 2, 2, 1],
+    "╉": [1, 2, 2, 2],
+    "╊": [2, 1, 2, 2],
+    "╋": [2, 2, 2, 2],
+    "═": [2, 2, 0, 0],
+    "║": [0, 0, 2, 2],
+    "╒": [0, 2, 0, 1],
+    "╓": [0, 1, 0, 2],
+    "╔": [0, 2, 0, 2],
+    "╕": [2, 0, 0, 1],
+    "╖": [1, 0, 0, 2],
+    "╗": [2, 0, 0, 2],
+    "╘": [0, 2, 1, 0],
+    "╙": [0, 1, 2, 0],
+    "╚": [0, 2, 2, 0],
+    "╛": [2, 0, 1, 0],
+    "╜": [1, 0, 2, 0],
+    "╝": [2, 0, 2, 0],
+    "╞": [0, 2, 1, 1],
+    "╟": [0, 1, 2, 2],
+    "╠": [0, 2, 2, 2],
+    "╡": [2, 0, 1, 1],
+    "╢": [1, 0, 2, 2],
+    "╣": [2, 0, 2, 2],
+    "╤": [1, 1, 0, 2],
+    "╥": [2, 2, 0, 1],
+    "╦": [2, 2, 0, 2],
+    "╧": [1, 1, 2, 0],
+    "╨": [2, 2, 1, 0],
+    "╩": [2, 2, 2, 0],
+    "╪": [2, 2, 0, 1],
+    "╫": [1, 1, 2, 2],
+    "╬": [2, 2, 2, 2],
+    "╭": [0, 1, 0, 1],
+    "╮": [1, 0, 0, 1],
+    "╯": [1, 0, 1, 0],
+    "╰": [0, 1, 1, 0],
+    "╴": [1, 0, 0, 0],
+    "╵": [0, 0, 1, 0],
+    "╶": [0, 1, 0, 0],
+    "╷": [0, 0, 0, 1],
+    "╸": [2, 0, 0, 0],
+    "╹": [0, 0, 2, 0],
+    "╺": [0, 2, 0, 0],
+    "╻": [0, 0, 0, 2],
+    "╼": [1, 2, 0, 0],
+    "╽": [0, 0, 1, 2],
+    "╾": [2, 1, 0, 0],
+    "╿": [0, 0, 2, 1],
+  };
+
+  function paintBlockGlyph(c, glyph, x0, y0, x1, y1, fg) {
+    const w = x1 - x0;
+    const h = y1 - y0;
+    if (w <= 0 || h <= 0) return false;
+    const px = (fraction) => x0 + Math.round(w * fraction);
+    const py = (fraction) => y0 + Math.round(h * fraction);
+    const fill = (ax0, ay0, ax1, ay1) => {
+      if (ax1 > ax0 && ay1 > ay0) c.fillRect(ax0, ay0, ax1 - ax0, ay1 - ay0);
+    };
+    const cp = glyph.codePointAt(0);
+    c.fillStyle = fg;
+    if (cp === 0x2588) { // █
+      fill(x0, y0, x1, y1);
+      return true;
+    }
+    if (cp === 0x2580) { // ▀
+      fill(x0, y0, x1, py(0.5));
+      return true;
+    }
+    if (cp === 0x2584) { // ▄
+      fill(x0, py(0.5), x1, y1);
+      return true;
+    }
+    if (cp >= 0x2581 && cp <= 0x2587) { // ▁..▇ lower eighths
+      fill(x0, py((0x2588 - cp) / 8), x1, y1);
+      return true;
+    }
+    if (cp >= 0x2589 && cp <= 0x258f) { // ▉..▏ left eighths
+      fill(x0, y0, px((0x258f - cp + 1) / 8), y1);
+      return true;
+    }
+    if (cp === 0x2590) { // ▐
+      fill(px(0.5), y0, x1, y1);
+      return true;
+    }
+    if (cp === 0x2594) { // ▔
+      fill(x0, y0, x1, py(0.125));
+      return true;
+    }
+    if (cp === 0x2595) { // ▕
+      fill(px(0.875), y0, x1, y1);
+      return true;
+    }
+    // Quadrants, least significant bit per corner: UL=1, UR=2, LL=4, LR=8.
+    const quads = {
+      0x2596: 4, // ▖
+      0x2597: 8, // ▗
+      0x2598: 1, // ▘
+      0x2599: 13, // ▙
+      0x259a: 9, // ▚
+      0x259b: 7, // ▛
+      0x259c: 11, // ▜
+      0x259d: 2, // ▝
+      0x259e: 6, // ▞
+      0x259f: 14, // ▟
+    };
+    if (cp in quads) {
+      const mask = quads[cp];
+      if (mask & 1) fill(x0, y0, px(0.5), py(0.5));
+      if (mask & 2) fill(px(0.5), y0, x1, py(0.5));
+      if (mask & 4) fill(x0, py(0.5), px(0.5), y1);
+      if (mask & 8) fill(px(0.5), py(0.5), x1, y1);
+      return true;
+    }
+    const shade = cp === 0x2591
+      ? 0.25
+      : cp === 0x2592
+      ? 0.5
+      : cp === 0x2593
+      ? 0.75
+      : 0;
+    if (shade > 0) {
       c.save();
-      c.beginPath();
-      c.rect(clip.x0, clip.y0, clip.w, clip.h);
-      c.clip();
-      clipped = true;
+      c.globalAlpha *= shade;
+      c.fillStyle = fg;
+      c.fillRect(x0, y0, w, h);
+      c.restore();
+      return true;
     }
-    switch (op.op) {
-      case "text":
-        drawTextOp(c, op, base, false);
-        break;
-      case "link":
-        drawTextOp(c, op, base, true);
-        break;
-      case "fill":
-        drawFillOp(c, op, base);
-        break;
-      case "style":
-        drawStyleOp(c, op, base);
-        break;
-      case "bevel":
-        drawBevelOp(c, op, base);
-        break;
-      case "frame":
-        drawFrameOp(c, op, base);
-        break;
-      case "gadget":
-        drawGadgetOp(c, op, base);
-        break;
-      case "scrollbar":
-        drawScrollbarOp(c, op, base);
-        break;
-      case "chart":
-        drawChartOp(c, op, base);
-        break;
-      case "gauge":
-        drawGaugeOp(c, op, base);
-        break;
-      default:
-        // Unknown ops are ignored so a newer host cannot break this client.
-        break;
+    return false;
+  }
+
+  function paintBoxGlyph(c, glyph, x0, y0, x1, y1, fg) {
+    const seg = BOX_SEGMENTS[glyph];
+    if (!seg) return false;
+    const t = Math.max(1, Math.round(layout.k));
+    const off = t + 1;
+    const cx = Math.round((x0 + x1) / 2);
+    const cy = Math.round((y0 + y1) / 2);
+    c.fillStyle = fg;
+    const hline = (xa, xb, y, thick) => {
+      if (xb <= xa) return;
+      c.fillRect(xa, Math.round(y - thick / 2), xb - xa, thick);
+    };
+    const vline = (ya, yb, x, thick) => {
+      if (yb <= ya) return;
+      c.fillRect(Math.round(x - thick / 2), ya, thick, yb - ya);
+    };
+    const armH = (xa, xb, weight) => {
+      const lo = Math.min(xa, xb);
+      const hi = Math.max(xa, xb);
+      if (weight === 2) {
+        hline(lo, hi, cy - off, t);
+        hline(lo, hi, cy + off, t);
+      } else {
+        hline(lo, hi, cy, t);
+      }
+    };
+    const armV = (ya, yb, weight) => {
+      const lo = Math.min(ya, yb);
+      const hi = Math.max(ya, yb);
+      if (weight === 2) {
+        vline(lo, hi, cx - off, t);
+        vline(lo, hi, cx + off, t);
+      } else {
+        vline(lo, hi, cx, t);
+      }
+    };
+    const [left, right, up, down] = seg;
+    const inner = (weight) => (weight === 2 ? off : 0);
+    if (left) armH(x0, cx + inner(left), left);
+    if (right) armH(cx - inner(right), x1, right);
+    if (up) armV(y0, cy + inner(up), up);
+    if (down) armV(cy - inner(down), y1, down);
+    return true;
+  }
+
+  function paintGlyphGeometry(c, glyph, x0, y0, x1, y1, fg) {
+    if (!glyph) return false;
+    if (paintBlockGlyph(c, glyph, x0, y0, x1, y1, fg)) return true;
+    if (paintBoxGlyph(c, glyph, x0, y0, x1, y1, fg)) return true;
+    return false;
+  }
+
+  // ── Ops ─────────────────────────────────────────────────────────────────
+  function drawOp(c, op, base) {
+    // One op must never leak canvas state (a clip or a transform) into the
+    // ops that follow it: a throwing handler used to hide every later layer.
+    c.save();
+    try {
+      // A geometric op may carry the server-side clip rectangle. Painting past
+      // it is what made partly off-area windows (and their charts) bleed into
+      // neighbouring layers, so every op is clipped before it draws anything.
+      if (op.clip) {
+        const clip = rectFromBase(base, op.clip);
+        if (clip.w <= 0 || clip.h <= 0) return;
+        c.beginPath();
+        c.rect(clip.x0, clip.y0, clip.w, clip.h);
+        c.clip();
+      }
+      switch (op.op) {
+        case "text":
+          drawTextOp(c, op, base, false);
+          break;
+        case "link":
+          drawTextOp(c, op, base, true);
+          break;
+        case "fill":
+          drawFillOp(c, op, base);
+          break;
+        case "style":
+          drawStyleOp(c, op, base);
+          break;
+        case "bevel":
+          drawBevelOp(c, op, base);
+          break;
+        case "frame":
+          drawFrameOp(c, op, base);
+          break;
+        case "gadget":
+          drawGadgetOp(c, op, base);
+          break;
+        case "scrollbar":
+          drawScrollbarOp(c, op, base);
+          break;
+        case "chart":
+          drawChartOp(c, op, base);
+          break;
+        case "gauge":
+          drawGaugeOp(c, op, base);
+          break;
+        default:
+          // Unknown ops are ignored so a newer host cannot break this client.
+          break;
+      }
+    } finally {
+      c.restore();
     }
-    if (clipped) c.restore();
   }
 
   function drawTextOp(c, op, base, isLink) {
@@ -741,7 +1070,9 @@
       }
       if (!hidden) {
         c.fillStyle = fg;
-        c.fillText(part.g, left, Math.round((y0 + y1) / 2));
+        if (!paintGlyphGeometry(c, part.g, left, y0, right, y1, fg)) {
+          c.fillText(part.g, left, Math.round((y0 + y1) / 2));
+        }
         const thickness = Math.max(1, Math.round((y1 - y0) * 0.07));
         if (isLink || attrs.includes("underlined")) {
           c.fillRect(left, y1 - thickness, width, thickness);
@@ -791,15 +1122,18 @@
     c.textBaseline = "middle";
     c.textAlign = "left";
     for (let row = 0; row < rows; row++) {
-      const gy = Math.round(
-        cssY(base.y + num(rectIn.y) + (row + 0.5) * bmH),
-      );
+      const gy0 = Math.round(cssY(base.y + num(rectIn.y) + row * bmH));
+      const gy1 = Math.round(cssY(base.y + num(rectIn.y) + (row + 1) * bmH));
+      const gy = Math.round((gy0 + gy1) / 2);
       for (let col = 0; col < cols; col++) {
-        const gx = Math.round(
-          cssX(base.x + num(rectIn.x) + col * bmW),
-        );
+        const gx = Math.round(cssX(base.x + num(rectIn.x) + col * bmW));
         if (gx >= rect.x1) continue;
-        c.fillText(ch, gx, gy);
+        const gx1 = Math.round(
+          cssX(base.x + num(rectIn.x) + (col + 1) * bmW),
+        );
+        if (!paintGlyphGeometry(c, ch, gx, gy0, gx1, gy1, fg)) {
+          c.fillText(ch, gx, gy);
+        }
       }
     }
     c.restore();
@@ -897,6 +1231,72 @@
     drawGlyphCentered(c, rect, glyph, fg);
   }
 
+  // Frame gadgets carry a text label, not one centred glyph: the terminal
+  // renders the close button as `[■]` across three cells. Drawing one
+  // character per cell keeps glyph presence and the cell grid aligned.
+  function paintGadgetText(c, rect, text, stateName, normalFg, normalBg) {
+    const chars = Array.from(typeof text === "string" ? text : "");
+    const hover = stateName === "hover";
+    const isPressed = stateName === "pressed";
+    let bg = normalBg;
+    let fg = normalFg;
+    if (hover) {
+      bg = theme.gadgetHoverBg;
+      fg = theme.gadgetHoverFg;
+    }
+    if (isPressed) {
+      bg = theme.gadgetPressedBg;
+      fg = theme.gadgetPressedFg;
+    }
+    paintRect(c, rect, bg);
+    if (chars.length === 0) return;
+    if (hover || isPressed) {
+      const edge = Math.max(1, Math.round(layout.k));
+      paintBevel(
+        c,
+        rect,
+        edge,
+        shade(bg, 0.5),
+        shade(bg, -0.5),
+        isPressed ? "recessed" : "raised",
+      );
+    }
+    const cells = Math.max(
+      1,
+      Math.round(rect.w / Math.max(1, layout.cellW)),
+    );
+    c.save();
+    c.beginPath();
+    c.rect(rect.x0, rect.y0, rect.w, rect.h);
+    c.clip();
+    c.fillStyle = fg;
+    c.font = fontSpec(false, false, layout.fontPx);
+    c.textBaseline = "middle";
+    const midY = Math.round((rect.y0 + rect.y1) / 2);
+    if (chars.length === cells) {
+      c.textAlign = "left";
+      const step = rect.w / cells;
+      for (let i = 0; i < chars.length; i++) {
+        c.fillText(chars[i], Math.round(rect.x0 + i * step), midY);
+      }
+    } else {
+      c.textAlign = "center";
+      c.fillText(chars.join(""), Math.round((rect.x0 + rect.x1) / 2), midY);
+    }
+    c.restore();
+  }
+
+  function gadgetLabel(kind) {
+    const labels = {
+      close: theme.gadgetClose,
+      zoom: theme.gadgetZoom,
+      depth: theme.gadgetDepth,
+      size: theme.gadgetSize,
+      arrow: GADGET_GLYPHS.arrow,
+    };
+    return typeof labels[kind] === "string" ? labels[kind] : "";
+  }
+
   function gadgetState(spec, kind) {
     const map = {
       close: spec.close,
@@ -930,23 +1330,30 @@
       paintRect(c, titleBar, titleBg);
     }
 
-    const edge = Math.max(1, Math.round(2 * layout.k));
-    paintBevel(
-      c,
-      outer,
-      edge,
-      shade(titleBg, 0.55),
-      shade(titleBg, -0.55),
-      "raised",
+    // The frame is a cell-aligned double-line box, not a multi-pixel bevel:
+    // its ink stays centred inside each border cell, so the shared edge of two
+    // neighbouring cells never carries a seam. It is painted after the title
+    // and gadgets, skipping the cells they own.
+    const bmW = Math.max(1, state.base.width);
+    const bmH = Math.max(1, state.base.height);
+    const frameFg = active ? theme.frameActiveFg : theme.frameInactiveFg;
+    const outerCells = Math.max(
+      1,
+      Math.round(num(lay.outer && lay.outer.width) / bmW),
     );
+    const outerRows = Math.max(
+      1,
+      Math.round(num(lay.outer && lay.outer.height) / bmH),
+    );
+    const outerBaseX = num(lay.outer && lay.outer.x);
+    const outerBaseY = num(lay.outer && lay.outer.y);
+    let titleRunStart = -1;
+    let titleRunEnd = -1;
+    const gadgetRects = [];
+    let resizeRect = null;
 
     // Title: centred over the whole outer width, clipped to title_text.
     if (titleBar && typeof spec.title === "string" && spec.title.length > 0) {
-      const bmW = Math.max(1, state.base.width);
-      const outerCells = Math.max(
-        1,
-        Math.round(num(lay.outer && lay.outer.width) / bmW),
-      );
       const titleText = lay.title_text
         ? rectFromBase(base, lay.title_text)
         : titleBar;
@@ -962,11 +1369,19 @@
       if (available >= 2 && titleText.w > 0 && full.length > 0) {
         const ideal = Math.floor((outerCells - full.length) / 2);
         const start = Math.max(0, ideal, titleTextCell);
-        const visible = Math.min(
-          full.length,
-          titleTextCell + available - start,
+        // Clamp the run to the title area AND to the remaining characters.
+        // Indexing past `full` yields `undefined`, which fillText paints as
+        // the literal word "undefined" — once per remaining cell.
+        // `start` is a cell offset and `full` is zero-based, so the run length
+        // is bounded by `full.length`: indexing `full[start + i]` used to run
+        // off the array, and fillText then painted "undefined" per cell.
+        const visible = Math.max(
+          0,
+          Math.min(full.length, titleTextCell + available - start),
         );
         const truncated = start + full.length > titleTextCell + available;
+        titleRunStart = start;
+        titleRunEnd = start + visible - 1;
         c.save();
         c.beginPath();
         c.rect(titleText.x0, titleText.y0, titleText.w, titleText.h);
@@ -974,17 +1389,28 @@
         c.font = fontSpec(true, false, layout.fontPx);
         c.textBaseline = "middle";
         c.textAlign = "left";
-        c.fillStyle = titleFg;
+        let painted = "";
         for (let i = 0; i < visible; i++) {
-          const cellPosition = num(lay.outer && lay.outer.x) +
-            (start + i) * bmW;
+          const cellPosition = outerBaseX + (start + i) * bmW;
           const gx = Math.round(cssX(base.x + cellPosition));
-          const glyph = truncated && i === visible - 1 ? "…" : full[start + i];
-          c.fillText(
-            glyph,
+          const gx1 = Math.round(cssX(base.x + cellPosition + bmW));
+          // Clear the border ink under the title run (including its spaces),
+          // then draw the glyph. A glyph can never overhang into a neighbour
+          // because that neighbour is cleared before its own glyph is drawn.
+          c.fillStyle = titleBg;
+          c.fillRect(
             gx,
-            Math.round(titleText.y0 + titleText.h / 2),
+            titleText.y0,
+            Math.max(1, gx1 - gx),
+            titleText.h,
           );
+          const glyph = truncated && i === visible - 1 ? "…" : full[i];
+          painted += glyph;
+          c.fillStyle = titleFg;
+          c.fillText(glyph, gx, Math.round(titleText.y0 + titleText.h / 2));
+        }
+        if (painted && state.titleRuns.length < 256) {
+          state.titleRuns.push({ title: String(spec.title), text: painted });
         }
         c.restore();
       }
@@ -996,10 +1422,11 @@
       if (!gadget || typeof gadget !== "object") continue;
       const rect = rectFromBase(base, gadget.rect);
       if (rect.w <= 0 || rect.h <= 0) continue;
-      paintGadget(
+      gadgetRects.push(rect);
+      paintGadgetText(
         c,
         rect,
-        GADGET_GLYPHS[gadget.gadget] ?? "?",
+        gadgetLabel(gadget.gadget),
         gadgetState(spec, gadget.gadget),
         gadgetFg,
         titleBg,
@@ -1009,10 +1436,11 @@
     if (lay.resize_grip) {
       const rect = rectFromBase(base, lay.resize_grip);
       if (rect.w > 0 && rect.h > 0) {
-        paintGadget(
+        resizeRect = rect;
+        paintGadgetText(
           c,
           rect,
-          GADGET_GLYPHS.size,
+          gadgetLabel("size"),
           gadgetState(spec, "size"),
           gadgetFg,
           frameBg,
@@ -1034,6 +1462,38 @@
         shade(theme.scrollTrack, -0.5),
         "recessed",
       );
+    }
+
+    // The outline is painted last, on every border cell the title run and the
+    // gadgets do not own: the line stays continuous without drawing over a
+    // title glyph or filling a title space that must stay background.
+    const overlaps = (rect, x0, y0, x1, y1) =>
+      rect.x0 < x1 && rect.x1 > x0 && rect.y0 < y1 && rect.y1 > y0;
+    for (let cy = 0; cy < outerRows; cy++) {
+      for (let cx = 0; cx < outerCells; cx++) {
+        let glyph = null;
+        if (cy === 0 && cx === 0) glyph = "╔";
+        else if (cy === 0 && cx === outerCells - 1) glyph = "╗";
+        else if (cy === outerRows - 1 && cx === 0) glyph = "╚";
+        else if (cy === outerRows - 1 && cx === outerCells - 1) glyph = "╝";
+        else if (cy === 0 || cy === outerRows - 1) glyph = "═";
+        else if (cx === 0 || cx === outerCells - 1) glyph = "║";
+        if (!glyph) continue;
+        if (cy === 0 && cx >= titleRunStart && cx <= titleRunEnd) continue;
+        const gx0 = Math.round(cssX(base.x + outerBaseX + cx * bmW));
+        const gy0 = Math.round(cssY(base.y + outerBaseY + cy * bmH));
+        const gx1 = Math.round(
+          cssX(base.x + outerBaseX + (cx + 1) * bmW),
+        );
+        const gy1 = Math.round(
+          cssY(base.y + outerBaseY + (cy + 1) * bmH),
+        );
+        if (gadgetRects.some((rect) => overlaps(rect, gx0, gy0, gx1, gy1))) {
+          continue;
+        }
+        if (resizeRect && overlaps(resizeRect, gx0, gy0, gx1, gy1)) continue;
+        paintBoxGlyph(c, glyph, gx0, gy0, gx1, gy1, frameFg);
+      }
     }
   }
 
@@ -1095,12 +1555,9 @@
       "recessed",
     );
 
-    const bmW = Math.max(1, state.base.width);
-    const bmH = Math.max(1, state.base.height);
-    const arrowBase = vertical ? bmH : bmW;
     const length = vertical ? rect.h : rect.w;
     const arrow = Math.min(
-      Math.max(2, Math.round(arrowBase * layout.k)),
+      Math.max(2, Math.round(vertical ? layout.cellH : layout.cellW)),
       Math.max(2, Math.floor(length / 3)),
     );
     const trackStart = (vertical ? rect.y0 : rect.x0) + arrow;
@@ -1108,7 +1565,7 @@
 
     const minThumb = Math.max(
       2,
-      Math.round((vertical ? 2 * bmH : 2 * bmW) * layout.k),
+      Math.round(vertical ? 2 * layout.cellH : 2 * layout.cellW),
     );
     let thumb = total > 0
       ? Math.round(trackLength * (visible / total))
@@ -1360,11 +1817,14 @@
       );
     }
 
+    // Without axes the plot is the full op rectangle: the cell renderer maps
+    // one point per cell column, so an extra device-pixel inset would shift
+    // the bars off the cell grid and bleed into the neighbouring cell.
     const plot = {
-      x0: rect.x0 + (axes ? Math.max(2, Math.round(layout.cellW * 6)) : 2),
-      y0: rect.y0 + titleHeight + 3,
-      x1: rect.x1 - (axes ? Math.max(2, Math.round(layout.cellW * 2)) : 2),
-      y1: rect.y1 - (axes ? Math.max(2, Math.round(layout.cellH * 1.1)) : 2),
+      x0: rect.x0 + (axes ? Math.max(2, Math.round(layout.cellW * 6)) : 0),
+      y0: rect.y0 + titleHeight + (axes ? 3 : 0),
+      x1: rect.x1 - (axes ? Math.max(2, Math.round(layout.cellW * 2)) : 0),
+      y1: rect.y1 - (axes ? Math.max(2, Math.round(layout.cellH * 1.1)) : 0),
     };
     if (plot.x1 - plot.x0 < 4 || plot.y1 - plot.y0 < 4) {
       c.restore();
@@ -1419,20 +1879,18 @@
       c.fillStyle = color;
       if (bars) {
         const groupWidth = (plot.x1 - plot.x0) / Math.max(1, maxPoints);
-        const barWidth = Math.max(
-          1,
-          groupWidth / Math.max(1, series.length),
-        );
+        const lanes = Math.max(1, series.length);
         for (let i = 0; i < points.length; i++) {
-          const px = plot.x0 + i * groupWidth + si * barWidth;
+          const columnX0 = Math.round(plot.x0 + i * groupWidth);
+          const columnX1 = Math.round(plot.x0 + (i + 1) * groupWidth);
+          const sub = (columnX1 - columnX0) / lanes;
+          const x0 = Math.round(columnX0 + si * sub);
+          const x1 = Math.round(columnX0 + (si + 1) * sub);
           const py = chartY(plot, ranges, num(points[i].y));
-          const top = clamp(py, plot.y0, plot.y1);
-          c.fillRect(
-            Math.round(px),
-            Math.round(top),
-            Math.max(1, Math.floor(barWidth) - 1),
-            Math.round(plot.y1 - top),
-          );
+          const bottom = Math.round(plot.y1);
+          const top = Math.round(clamp(py, plot.y0, plot.y1));
+          if (top >= bottom) continue;
+          c.fillRect(x0, top, Math.max(1, x1 - x0), bottom - top);
         }
       } else {
         c.lineWidth = 1.5;
@@ -1645,15 +2103,18 @@
     c.font = fontSpec(false, false, 13);
     c.textAlign = "center";
     c.textBaseline = "middle";
-    c.fillText(text, Math.round(layout.cssW / 2), Math.round(layout.cssH / 2));
+    c.fillText(text, Math.round(layout.bw / 2), Math.round(layout.bh / 2));
     c.textAlign = "left";
   }
 
   function paintScene() {
     const c = sceneCtx;
-    c.setTransform(layout.sx, 0, 0, layout.sy, 0, 0);
-    c.clearRect(0, 0, layout.cssW, layout.cssH);
+    // Device pixels, identity transform: every cell edge is a whole device
+    // pixel, which is what keeps adjacent cells seam-free.
+    c.setTransform(1, 0, 0, 1, 0, 0);
+    c.clearRect(0, 0, layout.bw, layout.bh);
     state.linkHits = [];
+    state.titleRuns = [];
 
     if (
       !state.hasSession || state.desktop.cols <= 0 || state.desktop.rows <= 0
@@ -1680,8 +2141,11 @@
         if (!op || typeof op.op !== "string") continue;
         try {
           drawOp(c, op, base);
-        } catch (_err) {
+        } catch (err) {
           // One malformed op must not blank the rest of the frame.
+          if (state.paintErrors.length < 20) {
+            state.paintErrors.push(`${layer.id}/${op.op}: ${messageOf(err)}`);
+          }
         }
       }
     }
@@ -1709,7 +2173,6 @@
     c.setTransform(1, 0, 0, 1, 0, 0);
     c.clearRect(0, 0, els.screen.width, els.screen.height);
     c.drawImage(els.scene, 0, 0);
-    c.setTransform(layout.sx, 0, 0, layout.sy, 0, 0);
 
     drawCursor(c);
 
@@ -1721,8 +2184,8 @@
       c.strokeRect(
         1,
         1,
-        Math.max(1, layout.cssW - 2),
-        Math.max(1, layout.cssH - 2),
+        Math.max(1, layout.bw - 2),
+        Math.max(1, layout.bh - 2),
       );
       c.restore();
     }
@@ -2395,17 +2858,20 @@
     const bm = state.base;
     const cols = Math.max(1, state.desktop.cols);
     const rows = Math.max(1, state.desktop.rows);
-    const bx = (cssXValue - layout.originX) / Math.max(0.0001, layout.k);
-    const by = (cssYValue - layout.originY) / Math.max(0.0001, layout.k);
-    const cellX = clampInt(Math.floor(bx / bm.width), 0, cols - 1);
-    const cellY = clampInt(Math.floor(by / bm.height), 0, rows - 1);
+    // CSS -> device pixels with the same factors the canvas uses, then into
+    // the integer cell grid that is actually painted. Using the unrounded
+    // origin/scale made clicks land a cell off near right/bottom cell edges.
+    const dx = cssXValue * layout.sx - layout.originX;
+    const dy = cssYValue * layout.sy - layout.originY;
+    const cellX = clampInt(Math.floor(dx / layout.cellW), 0, cols - 1);
+    const cellY = clampInt(Math.floor(dy / layout.cellH), 0, rows - 1);
     const offsetX = clampInt(
-      Math.floor(bx - cellX * bm.width),
+      Math.round((dx - cellX * layout.cellW) / Math.max(0.0001, layout.scaleX)),
       0,
       bm.width - 1,
     );
     const offsetY = clampInt(
-      Math.floor(by - cellY * bm.height),
+      Math.round((dy - cellY * layout.cellH) / Math.max(0.0001, layout.scaleY)),
       0,
       bm.height - 1,
     );
@@ -2422,8 +2888,9 @@
 
   function hitTestLink(event) {
     const rect = els.screen.getBoundingClientRect();
-    const x = event.clientX - rect.left;
-    const y = event.clientY - rect.top;
+    // Link hits are recorded in device pixels by the text renderer.
+    const x = (event.clientX - rect.left) * layout.sx;
+    const y = (event.clientY - rect.top) * layout.sy;
     for (let i = state.linkHits.length - 1; i >= 0; i--) {
       const hit = state.linkHits[i];
       if (x >= hit.x0 && x <= hit.x1 && y >= hit.y0 && y <= hit.y1) {
@@ -2702,6 +3169,34 @@
   }, BLINK_MS);
 
   setInterval(updateStats, 500);
+
+  // Read-only probe for the real-browser end-to-end test. Every accessor is a
+  // defensive snapshot: it copies mutable state and exposes no rendered text
+  // beyond the recorded title runs. Never the token, the socket or any other
+  // connection state.
+  globalThis.turboTuiProbe = {
+    layout: () => ({ ...layout }),
+    wm: () => JSON.parse(JSON.stringify(state.wm)),
+    desktop: () => ({ cols: state.desktop.cols, rows: state.desktop.rows }),
+    base: () => ({ width: state.base.width, height: state.base.height }),
+    status: () => state.status,
+    order: () => Array.from(state.layers.keys()),
+    layers: () =>
+      Array.from(state.layers.values()).map((layer) => ({
+        id: layer.id,
+        origin: {
+          cell: { x: layer.origin.cell.x, y: layer.origin.cell.y },
+          offset: { x: layer.origin.offset.x, y: layer.origin.offset.y },
+        },
+        kinds: layer.ops.reduce((counts, op) => {
+          counts[op.op] = (counts[op.op] || 0) + 1;
+          return counts;
+        }, {}),
+      })),
+    titles: () =>
+      state.titleRuns.map((run) => ({ title: run.title, text: run.text })),
+    paintErrors: () => state.paintErrors.slice(),
+  };
 
   layoutNow();
   updateStats();

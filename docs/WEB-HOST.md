@@ -101,9 +101,11 @@ What the host does now:
 - When bound to IPv4 loopback it **also listens on `[::1]`** on the same port.
   A missing IPv6 stack is not fatal (the listener is skipped), and no
   non-loopback address is ever bound — that stays #45.
-- The bundle URLs carry a content hash and are served with
-  `Cache-Control: public, max-age=31536000, immutable`, so a reload does not
-  re-fetch the ~80 KB client over the WSL relay. HTML stays `no-store`.
+- The asset URL is `/client.js?v=<crate version>-<16-hex content hash>`. The
+  hashed URL is served with `Cache-Control: public, max-age=31536000, immutable`,
+  so a reload does not re-fetch the ~80 KB client over the WSL relay, while
+  `index.html`/HTML stays `no-store` and always points at the current hash.
+  `style.css` uses the same scheme.
 
 Verification, run from inside this WSL2 instance against the demo on a free WSL
 port (WSL localhost forwarding, NAT mode):
@@ -162,7 +164,8 @@ remote access, is #45). What the host enforces today:
   `base-uri 'none'`, `frame-ancestors 'none'`) on every response. `/` stays
   `Cache-Control: no-store`; `/client.js` and `/style.css` are `no-store` at
   their bare URL and `public, max-age=31536000, immutable` only when the query
-  matches the current content hash (`?v=<16 hex>`).
+  matches the current `<crate version>-<16-hex content hash>`
+  (`?v=<version>-<hash>`).
 - **Audit.** Connect/disconnect, auth failures, role changes and rejected
   messages are logged to stderr as `[web] …` lines — without the token. The
   token is only printed where a human needs it (startup banner, access URL,
@@ -331,8 +334,10 @@ no tunnel number in the table above. To reproduce on a host with sshd:
   `include_bytes!` — the Rust build never needs Deno.
 - **Deno** is used only as the checker: `deno check`, `deno lint`,
   `deno fmt` (never Node).
-- One **canvas**, `devicePixelRatio`-aware, letterboxed to fit the shared
-  desktop; real monospace text on the cell grid.
+- One **canvas**, painted in device pixels with integer cell metrics and an
+  identity transform, letterboxed to fit the shared desktop; real monospace
+  text on the cell grid. Block/box glyphs and the frame outline are geometry,
+  so adjacent cells have no seam.
 - **Semantic ops** rendered natively: frames with server-computed layouts,
   bevels, gadgets, scrollbars; charts and gauges are drawn from their data as
   vectors at the client's resolution.
@@ -360,6 +365,11 @@ no tunnel number in the table above. To reproduce on a host with sshd:
 - the access URL (`127.0.0.1`, `#token=` fragment) and `WebInfo`,
 - the URL file: content, mode `0600`, and removal on `shutdown()`,
 - the `[::1]` listener answering `/healthz` next to `127.0.0.1`.
+
+`tests/web_browser.rs` + `tests/e2e/browser.mjs` (real headless Chromium,
+opt-in via `TURBO_TUI_BROWSER_E2E=1` and `TURBO_TUI_PLAYWRIGHT_DIR`) checks
+per-cell dominant colours, seam-free blank cells, click-to-front and a title
+drag against the terminal buffer.
 
 Unit tests in `src/web/host.rs`: token generation/validation,
 constant-time compare, the origin-allowance matrix, loopback bind +

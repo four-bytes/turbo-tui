@@ -26,6 +26,7 @@
 - `GadgetState` is now exactly `Normal`/`Hover`/`Pressed`, aligned 1:1 with `foursix-look`; window focus and drag moved onto `FrameSpec.active`/`FrameSpec.dragging` and the cell look folds them back into the inactive and drag-time pens. `FrameSpec` gained `scrollbars: FrameScrollbars`. Cell output stays byte-identical and no dependency on the private look crate was added (Issue #51)
 
 ### Fixed
+- Real-browser rendering fixes (#97): the title run is clamped to the remaining characters (no repeated `undefined`), the canvas paints in integer device pixels with an identity transform (no cell seams), block/box glyphs are geometry, the frame outline is painted last and the bar chart's bars touch; cell hit testing uses the reported cell directly (no sub-cell snap); asset URLs are cache-busted with `?v=<crate version>-<16-hex content hash>` while HTML stays `no-store`; and a new opt-in headless-Chromium end-to-end test checks per-cell dominant colours, seam-free blank cells, click-to-front and a title drag against the terminal buffer.
 - Chart bounds on resize (#93): `Container::set_bounds` now applies a child's per-edge `GrowMode` to a
   stored layout anchor (the child rectangle plus the container size it was laid out at) instead of
   incrementally to the current rectangle. Squeezing a container below a child's extent (tile/cascade,

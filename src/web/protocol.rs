@@ -1208,6 +1208,9 @@ pub struct Pointer {
 
 impl Pointer {
     /// Converts to a cell position using the #36 snap rule (round half up).
+    ///
+    /// Sub-cell rounding is a wire helper, not a hit test: the browser already
+    /// sends the containing cell, and input mapping uses that cell directly.
     #[must_use]
     pub fn snapped_cell(self, metric: BaseMetric) -> Position {
         let snap = |cell: u16, offset: u16, cell_px: u16| {

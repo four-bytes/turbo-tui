@@ -106,10 +106,12 @@ lease is free or held by this client (`welcome.client` / `holder`).
 | F1–F12 | `key` with `{ "code": "function", "n": n }` |
 | Paste | `paste` with the clipboard text (the token field is excluded) |
 
-Pointer coordinates are converted from CSS pixels back through the layout
-transform into session base pixels and clamped to
-`{ cell, offset }` inside the desktop. Pointer moves are coalesced to one
-message per animation frame. Keyboard listeners sit on the window, so no hidden
+Pointer coordinates are converted from CSS pixels to canvas device pixels
+through the same integer cell grid the paint uses. The browser reports the
+containing cell (`floor`) plus the sub-cell offset, clamped inside the desktop;
+the server uses that reported cell directly as the hit cell — there is no
+sub-cell snap, so a click always hits what is drawn. Pointer moves are coalesced
+to one message per animation frame. Keyboard listeners sit on the window, so no hidden
 element has to be focused; the canvas shows a focus ring while the page is
 focused and connected. The token form swallows keys while it is focused.
 
@@ -124,15 +126,20 @@ targets are opened.
 
 ## Rendering notes
 
-- The desktop is letterboxed into the viewport:
-  `k = min(cssW / (cols × base.width), cssH / (rows × base.height))`. One session
-  cell is `base.width × k` by `base.height × k` CSS pixels. All rectangles,
-  bevels, gadget positions and scrollbar fills are rounded to whole CSS pixels,
-  so bevels stay crisp.
-- The canvas backing store is `cssSize × devicePixelRatio` and is redrawn when
-  the size, the DPR or the display list changes. The cursor blinks and the
-  focus ring are composited on top of a cached scene canvas, so blinking does
-  not repaint the whole layer stack.
+- The canvas backing store is sized in **device pixels**
+  (`round(cssSize × devicePixelRatio)`) and the client paints with an identity
+  transform. Cell metrics are integers (`floor(base.width × fit)` by
+  `floor(base.height × fit)`), so every cell edge is a whole device pixel and
+  two adjacent cells cannot leave an anti-aliased seam. The desktop is centred
+  (letterboxed) inside that integer grid.
+- Block and box-drawing glyphs are painted as geometry snapped to the cell
+  grid, not with `fillText`. The window frame outline is the terminal's border
+  glyphs (cell-aligned double-line ink) and is painted last; title and gadget
+  cells own their cells, so no glyph gets a border line running through it and
+  no border cell is half covered.
+- The canvas is redrawn when the size, the DPR or the display list changes. The
+  cursor blinks and the focus ring are composited on top of a cached scene
+  canvas, so blinking does not repaint the whole layer stack.
 - Text is drawn per grapheme on the cell grid with the system monospace stack
   (`ui-monospace, SFMono-Regular, Menlo, Consolas, "DejaVu Sans Mono",
   monospace`), `textBaseline = "middle"` and no fractional glyph origins. Wide
@@ -141,8 +148,9 @@ targets are opened.
   resolves through the standard xterm 256-colour cube, and `reset` falls back
   to the theme default. No skin is required: every op carries resolved colours.
 - The optional `snapshot.skin` is read defensively for the desktop background,
-  frame/title/interior and scrollbar colours. Missing keys keep the built-in
-  defaults. A later `skin` message replaces it and repaints.
+  frame/title/interior, scrollbar and chart colours (axis/grid/label pens and
+  the series palette). Missing keys keep the built-in defaults. A later `skin`
+  message replaces it and repaints.
 - Window-manager state (z-order, titles, focus, modal flags, controller) is
   shown in a text strip below the canvas, never over the session.
 - The client identifies itself via `welcome.client` and tracks the lease from
@@ -159,11 +167,15 @@ targets are opened.
   light/dark 2-base-pixel edges.
 - `gadget` also carries no colours; standalone gadgets use the neutral bevel
   face.
+- The frame border and frame-gadget glyph sets are the Turbo Vision ones
+  (`╔═╗║`, `[■]`, `□`, `_`) because the protocol carries geometry and colours
+  but not the theme's glyph characters. Carrying them in the skin is part of the
+  GUI-chrome follow-up (#98).
 - Blink attributes (`slow_blink`, `rapid_blink`) are ignored; the cursor has
   its own blink.
-- Charts and gauges are drawn from their data with colours from the built-in
-  chart palette. The skin JSON has no chart-colour section, so charts do not
-  follow a theme's series pens yet.
+- Charts and gauges are drawn from their data, not from rasterised cells.
+  Colours come from the skin's chart section when present, otherwise from the
+  built-in chart palette.
 
 ### Protocol gaps in this version
 
@@ -173,6 +185,23 @@ targets are opened.
 - `GadgetWire::Arrow` loses the arrow direction that the terminal renderer had,
   so a standalone arrow gadget falls back to an upward triangle. Scrollbar
   arrows are unaffected because the scrollbar op knows its orientation.
+
+## Browser end-to-end test
+
+`tests/web_browser.rs` starts a local host, records the terminal buffer as the
+expected cell grid and drives the embedded client in headless Chromium through
+`tests/e2e/browser.mjs`. The script reads every canvas pixel once, checks the
+dominant colour of each cell, scans shared edges of blank cells for seam pixels
+and exercises real pointer input (click-to-front and a title drag). It is
+opt-in because it needs Node.js and Playwright + Chromium:
+
+```bash
+TURBO_TUI_BROWSER_E2E=1 TURBO_TUI_PLAYWRIGHT_DIR=/path/to/pw \
+  cargo test --features web --test web_browser -- --nocapture
+```
+
+Without `TURBO_TUI_BROWSER_E2E=1` the test prints a skip line and returns, so a
+normal `cargo test` never needs a browser.
 
 ## Accessibility
 

@@ -739,6 +739,11 @@ fn test_http_index_has_csp_and_no_store() {
         index.contains("/client.js"),
         "index must reference the browser client"
     );
+    let version_prefix = format!("?v={}-", env!("CARGO_PKG_VERSION"));
+    assert!(
+        index.contains(&format!("/client.js{version_prefix}")),
+        "index must cache-bust client.js with the crate version and asset hash: {index}"
+    );
 
     let client = http_get(host.addr(), "/client.js");
     assert!(client.starts_with("HTTP/1.1 200"), "client.js is served");

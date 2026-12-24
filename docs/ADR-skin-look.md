@@ -317,7 +317,7 @@ decision for `FrameSpec.dragging`, not a separate pen.
 Follow-up issues (created from this ADR):
 
 1. **Create `foursix-look`** — geometry + vocabulary + skin model + `frame_layout`, serde feature:
-   in the FourSix engine.
+   in the FourSix workspace.
 2. **turbo-tui adoption** — move/re-export types; 3-state `GadgetState`; `cell_skin` implements the
    `turbo-vision` look and `frame_layout` for both drawing and hit-testing: #51.
 3. **`foursix-skin`** depends on `foursix-look`; remove `foursix_engine::Color`; built-in skins as

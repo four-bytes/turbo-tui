@@ -204,8 +204,9 @@ diffs, JSON v1, latest-frame-wins, one shared desktop, controller roles, two sec
       `docs/WEB-SECURITY.md`.
 
 Dependencies: #42 after #41 and #35 (done) · #43 after #42 · #44 after #35 (browser after #43,
-pixel part after #34) · #45 after #43 (and #44 for the monitoring case). #34 and #51 depend on
-the `foursix-look` crate; #52 depends on the `foursix-look` crate as well. #40 (prior art) runs in parallel and
+pixel part after #34) · #45 after #43 (and #44 for the monitoring case). #34 waits for
+the `foursix-look` crate; #51 is implemented locally without that dependency; #52 depends on the
+`foursix-look` crate. #40 (prior art) runs in parallel and
 may adjust positioning, not the protocol.
 
 ### Pixel geometry slices (ADR #36)

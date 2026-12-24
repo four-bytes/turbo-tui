@@ -176,8 +176,8 @@ resolution.
 - **Canvas trait:** widgets draw via `Canvas` instead of writing buffer cells directly. The canvas provides a metric (width × height of a character) that widgets compute with. Two implementations:
   - `CellCanvas`: unit = cell, metric 1 × 1. This is today's text mode; positioning is cell-wise.
   - `PixelCanvas`: adapter onto the FourSix Engine. Surface unit = pixel, metric from the font (e.g. 8 × 16); layout stays cell-based, sub-cell window positions come from the per-layer offset ([ADR #36](docs/ADR-pixel-geometry.md)), output via Sixel.
-- **FourSix Engine (own layer, developed in `four-sixel-lab`):** pixel engine with graphics commands (rect, line, blit), text, clipping, composition and dirty tracking. It knows nothing about terminals: Sixel is one output path of the host; web or a native window would be others. Game engines use it directly, without the workbench.
-- **Order:** (1) ✅ done in v0.4.0: own cell backend + `Canvas` trait + `CellCanvas`, migrate widgets, remove Ratatui (#10) → (2) build and measure the engine in `four-sixel-lab` → (3) `PixelCanvas` adapter, turbo-tui windows in Sixel mode
+- **FourSix Engine (own layer, developed in the FourSix project):** pixel engine with graphics commands (rect, line, blit), text, clipping, composition and dirty tracking. It knows nothing about terminals: Sixel is one output path of the host; web or a native window would be others. Game engines use it directly, without the workbench.
+- **Order:** (1) ✅ done in v0.4.0: own cell backend + `Canvas` trait + `CellCanvas`, migrate widgets, remove Ratatui (#10) → (2) build and measure the FourSix engine → (3) `PixelCanvas` adapter, turbo-tui windows in Sixel mode
 - **Open points for Sixel mode:** pixel mouse (`DECSET 1016`) in Windows Terminal; no text selection via the terminal (own selection + OSC 52); own fonts/HiDPI; bandwidth over SSH (adaptive fallback to text mode)
 - **Persistent buffer + dirty rects:** prerequisite for partial invalidation (v0.5.0, item 1) and for bandwidth-efficient Sixel over SSH.
 - **Tokio host (optional feature `tokio`):** UI owner task with `select!` over crossterm `EventStream`, service channels (`mpsc` for commands/results, `watch` for latest state) and a render tick (`MissedTickBehavior::Skip`, frame cap). Many parallel producers, **one** sequential consumer: the view tree stays in a single task (three-phase dispatch is sequential; no `Send`/locks needed). Service messages feed into the existing deferred event queue. Replaces the former "Channel-Based Events" item.
@@ -205,7 +205,7 @@ diffs, JSON v1, latest-frame-wins, one shared desktop, controller roles, two sec
 
 Dependencies: #42 after #41 and #35 (done) · #43 after #42 · #44 after #35 (browser after #43,
 pixel part after #34) · #45 after #43 (and #44 for the monitoring case). #34 and #51 depend on
-four-sixel-lab#58; #52 depends on four-sixel-lab#58 as well. #40 (prior art) runs in parallel and
+the `foursix-look` crate; #52 depends on the `foursix-look` crate as well. #40 (prior art) runs in parallel and
 may adjust positioning, not the protocol.
 
 ### Pixel geometry slices (ADR #36)
@@ -215,7 +215,7 @@ may adjust positioning, not the protocol.
 - [ ] **G2:** `Window` drag/resize with offsets, `Desktop` tile/cascade/shelf force zero, WM state
       serialization gains the offset.
 - [ ] **G3:** `PixelCanvas` exact geometry, `DECSET 1016` pointer mapping, look-owned
-      `frame_layout` hit-testing — the pixel half of #34, after four-sixel-lab#58 / #51.
+      `frame_layout` hit-testing — the pixel half of #34, after the `foursix-look` crate and #51.
 - [ ] **G4:** `RecordingCanvas`/browser layer origins and pointer conversion — geometry part of
       #42/#43.
 - [ ] **G5:** four-code adoption: persist offsets, opt in per window type, verify text mode

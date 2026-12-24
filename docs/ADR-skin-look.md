@@ -3,7 +3,7 @@
 - **Status:** Accepted (architect review 2026-11-27)
 - **Date:** 2026-11-27
 - **Issue:** #48
-- **Related:** #34, #35, #36, #41 · four-sixel-lab#35, four-sixel-lab#37, four-sixel-lab#51
+- **Related:** #34, #35, #36, #41 · the FourSix engine (skin model, crate split, `tracker-blue` layout variant)
 
 ## Context
 
@@ -23,8 +23,8 @@ renderer and the future web frontend (Dual UI #39/#41).
    `foursix_engine::Color` (lib.rs:12) and documents that rule as temporary, to be removed by this
    ADR (lib.rs:7–10). Its `Cargo.toml` depends on `foursix-engine`.
 3. **Pixel mode and pixel geometry are pending.** #34 (pixel `Canvas`) and #36 (pixel geometry)
-   mean gadget/title-bar geometry is no longer a 1×1 cell. four-sixel-lab#37 (crate split) and #51
-   (tracker-blue) will consume this decision.
+   mean gadget/title-bar geometry is no longer a 1×1 cell. The FourSix crate split and the
+   `tracker-blue` skin will consume this decision.
 
 The two binding constraints from the #35 review (recorded on #48) are the gadget-vocabulary split
 and look-owned geometry — decisions D and E below.
@@ -139,7 +139,7 @@ forward compatibility.
 **Options.** (a) Skins own layout. (b) Components own layout; skins only suggest a variant id.
 
 **Trade-offs.** (a) couples skin and layout and breaks when a layout changes independently
-(four-sixel-lab#51 `tracker-blue`). (b) keeps layout a component concern while letting a skin nudge
+(e.g. the FourSix `tracker-blue` skin). (b) keeps layout a component concern while letting a skin nudge
 the variant.
 
 **Decision.** (b). Layouts belong to components. A skin may only *suggest* a variant id; switching a
@@ -168,8 +168,8 @@ alternative names may include `look`, `tui-look`, `foursix-appearance`). It owns
    terminal/Sixel/engine types.
 
    **Placement and publishing.** The crate lives in the FourSix workspace
-   (`four-sixel-lab/crates/foursix-look`) until the FourSix extraction
-   (four-sixel-lab#49) creates a public repository. turbo-tui consumes it via a path dependency
+   (the `foursix-look` crate) until the FourSix extraction
+   creates a public repository. turbo-tui consumes it via a path dependency
    during development and via a pinned git rev/tag afterwards. Because turbo-tui is a published
    crate, the vocabulary definitions stay in turbo-tui behind `pub use` re-exports until
    `foursix-look` is published; only then does the definition move, keeping the existing
@@ -317,34 +317,34 @@ decision for `FrameSpec.dragging`, not a separate pen.
 Follow-up issues (created from this ADR):
 
 1. **Create `foursix-look`** — geometry + vocabulary + skin model + `frame_layout`, serde feature:
-   four-sixel-lab#58.
+   in the FourSix engine.
 2. **turbo-tui adoption** — move/re-export types; 3-state `GadgetState`; `cell_skin` implements the
    `turbo-vision` look and `frame_layout` for both drawing and hit-testing: #51.
 3. **`foursix-skin`** depends on `foursix-look`; remove `foursix_engine::Color`; built-in skins as
-   data: part of four-sixel-lab#37 / follow-up slices.
+   data: part of the FourSix crate split / follow-up slices.
 4. **FourSix pixel look** — implement the Canvas primitives for pixel mode: #34.
 5. **Theme JSON adapter/converter** + `schema_version`: #52.
 6. **Web / display-list serialization**: #41.
 
-Gating: #34 needs slice 2 (look-owned geometry + pixel family); four-sixel-lab#37 must not settle
+Gating: #34 needs slice 2 (look-owned geometry + pixel family); the FourSix crate split must not settle
 the skin crate before slices 1 and 3 land.
 
 ## Cross-references
 
 - turbo-tui: #34 (pixel mode), #35 (semantic primitives), #36 (pixel geometry), #39/#41 (Dual UI),
   #48 (this ADR).
-- four-sixel-lab: #35 (skin model), #37 (crate split), #51 (tracker-blue layout variant).
+- FourSix engine: skin model, crate split, `tracker-blue` layout variant.
 - Local files: `src/canvas.rs`, `src/cell_skin.rs`, `src/theme.rs`, `src/theme_json.rs`,
   `src/core/geometry.rs`, `themes/*.json`, `VISION.md`.
 
 ## Implementation note — turbo-tui vocabulary alignment (#51, 2026-11-29)
 
 Status: turbo-tui adopted the vocabulary locally. **No dependency on `foursix-look` was
-added**: that crate lives in the private `four-sixel-lab` workspace and is unpublished, while
+added**: that crate lives in the FourSix workspace and is unpublished, while
 turbo-tui is public. The local types mirror the look crate so the re-export in decision B stays
 a mechanical move.
 
-### Type mapping (1:1 with `four-sixel-lab/crates/foursix-look`)
+### Type mapping (1:1 with the `foursix-look` crate)
 
 | turbo-tui (`src/canvas.rs`) | `foursix-look` | Note |
 |---|---|---|

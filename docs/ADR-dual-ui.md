@@ -4,7 +4,7 @@
 - **Date:** 2026-11-27
 - **Issue:** #41
 - **Companion:** [ADR-pixel-geometry.md](ADR-pixel-geometry.md) — geometry units and free pixel positioning
-- **Related:** #34, #35, #36, #39, #42, #43, #44, #45, #48 · four-sixel-lab#58
+- **Related:** #34, #35, #36, #39, #42, #43, #44, #45, #48 · the `foursix-look` crate
 
 ## Context
 
@@ -184,7 +184,7 @@ local renderers.
 the start. (c) Render text as image runs.
 
 **Trade-offs.** (a) is crisp on HiDPI, searchable/selectable later, cheap and consistent with the
-terminal grid; it cannot do proportional typography. (b) is the M4 vision (four-sixel-lab#23) but
+terminal grid; it cannot do proportional typography. (b) is the M4 vision (proportional fonts in the FourSix engine) but
 needs a layout engine, font metrics per client and a different protocol. (c) is a raster viewer.
 
 **Decision.** (a). Text ops carry `text`, a layer-local cell origin and the base cell metric; the

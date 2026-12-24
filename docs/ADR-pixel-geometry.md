@@ -4,7 +4,7 @@
 - **Date:** 2026-11-27
 - **Issue:** #36
 - **Companion:** [ADR-dual-ui.md](ADR-dual-ui.md) — the protocol and multi-client model built on this geometry
-- **Related:** #34, #35, #41, #48 · four-sixel-lab#23, four-sixel-lab#58
+- **Related:** #34, #35, #41, #48 · the FourSix engine, the `foursix-look` crate
 
 ## Context
 
@@ -137,7 +137,7 @@ grid-based for selection, and still allows a window to sit at any pixel position
 **Decision.** (b). A window can be positioned at `cell + (dx, dy)` pixels; its title, labels and
 editor text start at the nearest glyph origin *inside* that window. The frame, bevels, background
 and gadgets move freely; text does not. Proportional/free text layout is explicitly an M4 concern
-(`VISION.md` §5, four-sixel-lab#23), not part of this decision.
+(`VISION.md` §5), not part of this decision.
 
 ## Question 4 — Snap rule (mapping back to cells)
 
@@ -311,13 +311,13 @@ No other consumer is expected to break; `Rect`'s meaning is preserved.
    ignore offsets, free drag normalises across cell boundaries.
 3. **PixelCanvas exact geometry and input.** Implement offsets and `supports_subcell` in
    `PixelCanvas`; `DECSET 1016` mapping; `Look::frame_layout` hit-testing in surface space. This
-   is the pixel half of #34 and needs four-sixel-lab#58 / #51 vocabulary.
+   is the pixel half of #34 and needs the `foursix-look` / #51 vocabulary.
 4. **Recording/browser geometry.** `RecordingCanvas` records layer origins; the browser scales the
    session surface and converts pointers back to `cell + offset`. This is the geometry part of
    #42/#43.
 5. **four-code adoption.** Persist offsets, opt in per window type, verify text mode unchanged.
 
-A four-sixel-lab spike measuring sub-cell drag is useful for slice 3 (encode cost, mouse sync), but
+A FourSix spike measuring sub-cell drag is useful for slice 3 (encode cost, mouse sync), but
 the decision above does not depend on a number. It should be filed as a lab spike, not block this
 ADR.
 
@@ -338,6 +338,6 @@ ADR.
 - [ADR-skin-look.md](ADR-skin-look.md) — shared `foursix-look` geometry, `Metrics` in pixels,
   look-owned `frame_layout`, cell mapping to `1 × 1`.
 - Issues: #34 (PixelCanvas), #35 (semantic primitives), #41 (Dual UI), #48 (look ADR).
-- four-sixel-lab: #23 (proportional fonts, M4), #58 (create `foursix-look`).
+- FourSix engine: proportional fonts (M4), the `foursix-look` crate.
 - Local files: `src/canvas.rs`, `src/core/geometry.rs`, `src/view.rs`, `src/window.rs`,
   `src/desktop.rs`, `src/container/draw.rs`, `VISION.md`, `ROADMAP.md`.

@@ -8,7 +8,7 @@ turbo-tui renders through its own cell types and terminal backend, widgets draw 
 trait, and the `ratatui` dependency is gone. This unlocks:
 
 - **Real dirty rects** — a persistent buffer instead of Ratatui's per-frame reset (`Terminal::swap_buffers` → `reset()`)
-- **A `PixelCanvas` later** — the FourSix Engine (developed in `four-sixel-lab`) plugs in as a second canvas implementation (roadmap step 3)
+- **A `PixelCanvas` later** — the FourSix Engine (developed in the FourSix project) plugs in as a second canvas implementation (roadmap step 3)
 - **No foreign core dependency** — turbo-tui only uses Ratatui as a cell buffer + diff today
 
 ## Current state (inventory, 2026-11-26)

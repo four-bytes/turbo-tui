@@ -10,7 +10,7 @@ One Rust stack, from the pixel engine up to the applications. An app built on it
 
 | Layer | Project | Role |
 |---|---|---|
-| Engine | **FourSix** (incubated in `four-sixel-lab`, to become a public repo: four-bytes/four-sixel-lab#49) | Pixel surface, dirty rects, Sixel/Kitty output, text fallback, skins, UI widgets, media components (FLI, MOD) |
+| Engine | **FourSix** (to become a public repo) | Pixel surface, dirty rects, Sixel/Kitty output, text fallback, skins, UI widgets, media components (FLI, MOD) |
 | Framework | **turbo-tui** | Turbo Vision-style windowing, own cell backend, `Canvas` (cell / pixel / recording), Dual UI |
 | Apps | **four-code** (IDE), later **four-office** | Consumers and showcases |
 
@@ -37,12 +37,12 @@ These follow from decisions that are already made:
 
 | Milestone | Outcome | Issues |
 |---|---|---|
-| **M1** | four-code in pixel mode with the Workbench look | #34, #35, #37 · four-bytes/four-code#10, four-bytes/four-code#11 · four-bytes/four-sixel-lab#37, four-bytes/four-sixel-lab#49 |
+| **M1** | four-code in pixel mode with the Workbench look | #34, #35, #37 · four-bytes/four-code#10, four-bytes/four-code#11 · the FourSix engine |
 | **M2** | Dual UI locally: four-code in terminal and browser at the same time, windows synced in both directions | #39 (#41, #42, #43) |
 | **M3** | Data widgets and the open-port web GUI; covers the DevOps and vibe-coding use cases | #44, #45 |
-| **M4** | Proportional fonts and free pixel positioning; groundwork for four-office | #36 · four-bytes/four-sixel-lab#23 |
+| **M4** | Proportional fonts and free pixel positioning; groundwork for four-office | #36 · the FourSix engine |
 
-Licensing is settled before the next release: turbo-tui, so far released under MIT, moves to Apache-2.0 with v0.5.0 (#38; v0.4.0 and earlier stay MIT). FourSix gets its own public Apache-2.0 repo before turbo-tui depends on it (four-bytes/four-sixel-lab#49).
+Licensing is settled before the next release: turbo-tui, so far released under MIT, moves to Apache-2.0 with v0.5.0 (#38; v0.4.0 and earlier stay MIT). FourSix gets its own public Apache-2.0 repo before turbo-tui depends on it.
 
 ## 6. Non-goals for now
 
